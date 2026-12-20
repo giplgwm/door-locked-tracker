@@ -52,8 +52,8 @@ decision-log entry).
 - **Calibration is still easy to change, without reflashing.** The app writes the reference
   vectors to the database, and the device picks them up through its config stream. That was
   the main reason for classifying on the server.
-- **Diagnostics are reduced but not lost.** `unknown` covers a part-turned lock and a
-  fallen-off magnet (section 5.2). During calibration the app sees the live vector.
+- **Diagnostics are reduced but not lost.** `unknown` covers readings that match neither
+  position (section 5.2; with the current mounting a fallen-off magnet reads `unlocked`). During calibration the app sees the live vector.
   Long-term drift tracking is lost: the device keeps no history.
 
 ### Why Firebase Realtime Database as the relay
@@ -183,17 +183,45 @@ turning a magnet can change its direction more than its strength.
   `t = (v−U)·(L−U) / |L−U|²`, so `t = 0` at unlocked and `t = 1` at locked. This is the
   natural continuous version of "nearest reference vector", and it gives one number to put
   thresholds on.
-- **Hysteresis: locked above 0.65, unlocked below 0.35** (`LOCK_T_HIGH`/`LOCK_T_LOW`). In
-  between, the current state is kept. From `unknown` or a fresh calibration, the middle band
-  stays `unknown`. A reading hovering near 0.5 can't flap.
+- **The mounting:** the magnet sits on the end of the lever that turns when the door is
+  locked. Locking swings it from about 5–6″ from the sensor to about 1–2″. The field of a
+  small magnet falls off with roughly the cube of the distance, so the locked reading is
+  tens of times stronger than the unlocked one.
+- **Hysteresis: locked above 0.30, unlocked below 0.15** by default (`LOCK_T_HIGH`/
+  `LOCK_T_LOW`). In between, the current state is kept. From `unknown` or a fresh
+  calibration, the middle band stays `unknown`, so a reading near a cutoff can't flap.
+  - *Why so far below 1:* `t` is linear in field, but the field is cubic in distance.
+    With unlocked at 5.5″ and locked at 1.5″, the old 0.65/0.35 put "locked" at ≲1.73″
+    and "unlocked" at ≳2.1″: a lever stopping just 0.25″ short of the calibrated spot
+    gave `t` ≈ 0.57 and never turned locked. 0.30/0.15 are about 2.2″ and 2.7″, which
+    tolerates play in where the lever stops and is still far from 5–6″.
+- **The thresholds are set from the app** (`config/thresholds` =
+  `{lockAbove, unlockBelow}`, section 5.4) and stored in NVS like the calibration. The
+  `config.h` values are only the defaults, used when the database has none or an invalid
+  pair (anything but `0 < unlockBelow < lockAbove < 1`). *Why:* the right cutoffs depend on
+  the mounting and only show up on the real lock; tuning them shouldn't need a reflash.
+  The app shows the live `t` against the saved calibration, so the user can lock and unlock
+  a few times and see the margin. The app's slider keeps the two at least 0.05 apart; the
+  device only requires the order. Changing them doesn't reset the state: the next sample is
+  classified with the new values, through the debounce.
 - **Debounce of 500 ms** (`DEBOUNCE_MS`). A new state must hold that long before it's
   reported. A latch turn takes a few hundred ms, so a change still arrives within about
   1 s. Leaving `sensor_error` or `uncalibrated` isn't debounced, because there's no valid
   state to protect.
-- **`unknown` when the reading matches neither position:** off-line distance over
-  `0.5·|L−U|` (`OFF_AXIS_MAX_FRACTION`), or `t` outside [−0.5, 1.5]. This catches a
-  fallen-off magnet (the field drops back to Earth's background, usually off the line) and
-  some part-turned positions.
+- **No upper limit on `t`.** Past the locked reference (`t > 1`) is locked: in this
+  mounting, closer always means more locked. The old `t > 1.5` → `unknown` rule made
+  locking read `unknown` if the lever stopped about 0.2″ closer than at calibration
+  (`t` ≈ 1.55 at 1.3″).
+- **`unknown` when the reading matches neither position:** `t < −0.5` (`T_MIN`), or
+  off-line distance over `0.5·|L−U|·max(1, t)` (`OFF_AXIS_MAX_FRACTION`). The off-line
+  tolerance grows with `t` past 1 because the lever swings the magnet along an arc: past
+  the calibrated point the field's direction keeps changing, and the off-line part grows
+  with the field's strength. A fixed limit would bring back the `unknown`-when-closer
+  problem.
+- **A fallen-off magnet reads `unlocked`, not `unknown`, in this mounting.** At 5–6″ the
+  magnet adds little to Earth's background, so losing it moves the reading only slightly
+  below `t = 0`. That fails towards "unlocked", the state that prompts someone to check
+  the door. A half-turned lock still reads as the previous state or `unknown`.
 - **`sensor_error`** is reported immediately when the magnetometer is lost (section 5.1).
   During filter warm-up the previous state is kept.
 - **References closer than 5 µT are rejected** (`MIN_CAL_SEPARATION_UT`), mainly to avoid
@@ -258,6 +286,11 @@ The app does the capture. The device only stores and applies the result.
 3. The app writes `config/calibration` = `{unlocked, locked}`. The device's stream fires, the
    device fetches `config`, stores the vectors in NVS (`Preferences`, namespace `door`) and
    re-classifies.
+4. Optionally, the user adjusts the detection thresholds on the same screen. The app writes
+   `config/thresholds` = `{lockAbove, unlockBelow}` ("Use defaults" removes it), and the
+   device applies and stores them the same way (section 5.2). The thresholds are a separate
+   node from the calibration, so recalibrating keeps them, and they can be tuned without
+   recapturing.
 
 - **Declarative config rather than commands.** An earlier draft had the app send
   `captureLocked`/`captureUnlocked` commands for the device to execute. A command that sits
@@ -413,7 +446,8 @@ network overhead.
 
 ### 5.7 Configuration and secrets
 
-- `include/config.h` is committed: pins, timings, thresholds.
+- `include/config.h` is committed: pins, timings, and the default thresholds (the app can
+  override the lock/unlock cutoffs, section 5.2).
 - `include/secrets.h` is **git-ignored** and holds the Wi-Fi SSID and password, the Firebase
   Web API key and database URL, and the device's Firebase account. `include/secrets.example.h`
   is the committed template. The build stops with a clear `#error` if `secrets.h` is missing,
@@ -436,6 +470,7 @@ Everything for one sensor lives under `/devices/<deviceId>/`. Examples are in
 | `lastSeen` | device | Server timestamp (ms) of the last write |
 | `live` | device | `{x, y, z}` in µT, only during a calibration session |
 | `config/calibration` | app | `{unlocked:{x,y,z}, locked:{x,y,z}, savedAt}` |
+| `config/thresholds` | app | Optional `{lockAbove, unlockBelow}` on `t`. Absent or invalid: the firmware's `config.h` defaults (0.30/0.15; section 5.2) |
 | `config/liveNonce` | app | Any new integer opens or extends a calibration session (capped at 5 min, then a 15 min cooldown; section 5.4) |
 
 ### Access rules
@@ -477,7 +512,7 @@ create accounts.
   from the command line.
 - First verified build: PlatformIO Core 6.2.0, `espressif32` platform 9.0.0, Arduino-ESP32
   core 4.0.0 (ESP-IDF 6.1.1), ESP32-S3 target. Firmware 2.0 (Firebase) uses 16% of RAM and
-  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%; 2.3 is 89.9%). TLS and FirebaseClient added about
+  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%; 2.3 is 89.9%; 2.4 is 90.0%). TLS and FirebaseClient added about
   175 KB. Our code builds with no warnings. FirebaseClient 2.2.15 emits one
   `-Wheader-guard` warning from its own `AccessToken.h`. It's harmless, and we don't patch
   the library.
@@ -513,15 +548,15 @@ create accounts.
 
 | What | Status |
 |------|--------|
-| Firmware compiles | ✅ 2026-12-20 (2.3, session cap; 89.9% of the app partition). No warnings in our code. |
+| Firmware compiles | ✅ 2026-12-20 (2.4, thresholds from the app; 90.0% of the app partition). No warnings in our code. |
 | Calibration session cap | ✅ 2026-12-20 on hardware, with a test build (60 s cap, 30 s cooldown) and `liveNonce` bumped every ~18 s from the Firebase CLI: opened, extended up to the cap, cut off at 60 s, a bump during the cooldown ignored, reopened after it; `live` was being written during the reopened session. A single bump closed on its own after 45 s with no cooldown. The real 2.3.0 build then booted and opened a session on a bump. The 5/15 min values themselves weren't timed on hardware. |
 | Back-off | ✅ Stream back-off verified on hardware with a denied path. ⚠️ Sign-in back-off not yet tested on hardware. |
 | Runs on real hardware | ✅ 2026-12-20: boots, finds the QMC5883P at 0x2C, readings steady (~9 µT background). |
 | Firebase sign-in, stream, writes on hardware | ✅ 2026-12-20: sign-in, state write and config stream work; a calibration saved from the app arrived and was stored (on 2.1). 2.2 broke config delivery (section 5.5); fixed in 2.3, where `liveNonce` changes arrive again. A calibration save on 2.3 not yet re-tested from the app. |
 | Status LED | ⚠️ Serial log shows `offline` → `online` as expected. The physical LED and the error pattern haven't been checked by eye yet. |
-| Classifier | Logic reviewed only. Not unit-tested or tested with a real lock. |
+| Classifier | Logic reviewed only. Not unit-tested or tested with a real lock. The 2.4 thresholds (and the inch figures in section 5.2) come from a dipole estimate, not from measurements. Thresholds from the app not yet tried on hardware. |
 | QMC5883P register values | Checked against 2 community drivers. Not yet checked against the QST datasheet or real hardware. |
-| Flutter app | ✅ 2026-12-20: `flutter analyze` clean, debug APK builds (Flutter 3.50.3 / Dart 3.14.3), including the on-demand live readings change and the session-cap hint. ❌ Not yet run on a phone, so the refresh cap and lock-change bump are untested. iOS not built (needs a Mac). |
+| Flutter app | ✅ 2026-12-20: `flutter analyze` clean, debug APK builds (Flutter 3.50.3 / Dart 3.14.3), including the on-demand live readings change, the session-cap hint and the thresholds card. ❌ Not yet run on a phone, so the refresh cap and lock-change bump are untested. iOS not built (needs a Mac). |
 | Google sign-in | ⚠️ Configured (provider on, debug SHA-1/256 registered, OAuth clients in config, iOS URL scheme set). Not yet tried on a device. |
 
 ## 9. Open items
@@ -536,8 +571,12 @@ create accounts.
   beyond debug installs.
 - End-to-end test: calibrate, turn the lock, check that the state flips once per turn, and
   check `unknown` with the magnet removed and offline with the device unplugged.
-- Tune the classifier thresholds (`LOCK_T_*`, `OFF_AXIS_MAX_FRACTION`, `DEBOUNCE_MS`) on the
-  real lock.
+- Tune the thresholds on the real lock from the app: lock and unlock several times and check
+  the live position lands clearly past each cutoff. If they settle, consider making those
+  values the `config.h` defaults. `OFF_AXIS_MAX_FRACTION` and `DEBOUNCE_MS` are still
+  compile-time only.
+- Check whether the mounted magnet overflows ±8 G at 1–2″ (a 10×3 mm neodymium disc is
+  roughly 9 G at 1.5″ and over 20 G at 1″); see the range item below.
 - Unit-test `Classifier` (it's pure logic) with PlatformIO's native test runner.
 - Tighter database rules: device-only `state`/`lastSeen`/`live`, app-only `config`, and
   value validation.
@@ -553,6 +592,26 @@ create accounts.
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-20: Thresholds fit the lever mounting and are set from the app (firmware 2.4)
+
+- **The mounting is now known:** the magnet is on the end of the lock lever, about 5–6″
+  from the sensor unlocked and 1–2″ locked. The field rises with roughly the cube of
+  closeness, but `t` is linear in field, so the old cutoffs bunched into the last ~0.6″ of
+  travel, and locked only counted within about ±0.2″ of the calibrated spot (section 5.2).
+- **Default thresholds lowered from 0.65/0.35 to 0.30/0.15** (about 2.2″/2.7″ in that
+  geometry), to catch every lock even if the lever stops a little short.
+- **No more `t > 1.5` → `unknown`:** a magnet closer than at calibration is locked. The
+  off-line tolerance now scales with `max(1, t)`, so the swinging magnet's change of
+  direction past the calibrated point can't trigger `unknown` instead.
+  `T_OUT_OF_RANGE_MARGIN` replaced by `T_MIN` (−0.5).
+- **Thresholds come from `config/thresholds`**, set on the app's calibrate screen (a range
+  slider showing the live position against the saved calibration). They're stored in NVS,
+  and `config.h` holds the defaults. *Why:* the user expected them to be set alongside the
+  calibration, and the right values only show up on the real lock.
+- Recorded that a fallen-off magnet reads `unlocked` in this mounting, and that a strong
+  magnet at 1–2″ may overflow ±8 G (section 9). Firmware 2.4.0. App: `Thresholds` and
+  `Vec3.positionBetween` in `device.dart`.
 
 ### 2026-12-20: Device caps calibration sessions; stream events fixed (firmware 2.3)
 

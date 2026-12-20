@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+#include "config.h"
+
 struct Vec3 {
   float x, y, z;
 };
@@ -23,12 +25,20 @@ const char *lockStateName(LockState s);
 // reference L:  t = (v-U)·(L-U) / |L-U|²   (t=0 at unlocked, t=1 at locked).
 // Hysteresis on t stops flapping near the middle, the off-axis distance catches readings
 // that match neither position, and a state must hold for DEBOUNCE_MS before it's reported.
+// Readings past the locked reference (t > 1, magnet closer than at calibration) are locked.
 class Classifier {
  public:
   // Returns false (and stays uncalibrated) if the references are too close together.
   bool setReferences(const Vec3 &unlocked, const Vec3 &locked);
   void clearReferences();
   bool calibrated() const { return _calibrated; }
+
+  // Locked above lockAbove, unlocked below unlockBelow. Returns false (and keeps the current
+  // thresholds) unless 0 < unlockBelow < lockAbove < 1.
+  static bool validThresholds(float lockAbove, float unlockBelow);
+  bool setThresholds(float lockAbove, float unlockBelow);
+  float lockAbove() const { return _lockAbove; }
+  float unlockBelow() const { return _unlockBelow; }
 
   // Feed one smoothed sample. Returns true when the reported state changes.
   bool update(const Vec3 &v, uint32_t nowMs);
@@ -47,6 +57,7 @@ class Classifier {
   bool _calibrated = false;
   Vec3 _u{}, _axis{};  // axis = L - U
   float _axisLen2 = 0, _axisLen = 0;
+  float _lockAbove = LOCK_T_HIGH, _unlockBelow = LOCK_T_LOW;
 
   LockState _state = LockState::Uncalibrated;
   LockState _candidate = LockState::Uncalibrated;

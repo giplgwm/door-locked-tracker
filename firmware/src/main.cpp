@@ -45,6 +45,11 @@ struct Calibration {
   Vec3 unlocked, locked;
 };
 
+struct Thresholds {
+  float lockAbove, unlockBelow;
+};
+constexpr Thresholds kDefaultThresholds{LOCK_T_HIGH, LOCK_T_LOW};
+
 // ---- wifi / diagnostics
 uint32_t lastWifiAttemptMs = 0;
 bool wifiWasConnected = false;
@@ -133,10 +138,37 @@ void loadCalibration() {
   }
 }
 
+// nullptr = use the config.h defaults. Like the calibration, the app's values are kept in NVS
+// so they apply from boot, before the first config fetch.
+// onConfig only passes valid values, so a failure here means corrupt NVS.
+void applyThresholds(const Thresholds *thr, bool persist) {
+  const Thresholds &t = thr ? *thr : kDefaultThresholds;
+  if (!classifier.setThresholds(t.lockAbove, t.unlockBelow)) {
+    Serial.println("[thr] stored thresholds invalid, using defaults");
+    classifier.setThresholds(kDefaultThresholds.lockAbove, kDefaultThresholds.unlockBelow);
+    prefs.remove("thr");
+    return;
+  }
+  Serial.printf("[thr] locked above t=%.2f, unlocked below t=%.2f (%s)\n", (double)t.lockAbove,
+                (double)t.unlockBelow, thr ? "from app" : "defaults");
+  if (persist) {
+    if (thr) prefs.putBytes("thr", thr, sizeof(*thr));
+    else prefs.remove("thr");
+  }
+}
+
+void loadThresholds() {
+  Thresholds thr;
+  const bool have =
+      prefs.getBytesLength("thr") == sizeof(thr) && prefs.getBytes("thr", &thr, sizeof(thr)) == sizeof(thr);
+  applyThresholds(have ? &thr : nullptr, false);
+}
+
 // ------------------------------------------------------------------ config JSON
 //
 // /config is small and written only by our app, so a minimal scanner is enough:
-//   {"calibration":{"locked":{"x":..,"y":..,"z":..},"unlocked":{...}},"liveNonce":123}
+//   {"calibration":{"locked":{"x":..,"y":..,"z":..},"unlocked":{...}},"liveNonce":123,
+//    "thresholds":{"lockAbove":0.3,"unlockBelow":0.15}}
 
 // Finds `"key"` followed by ':' inside [s, e) and returns a pointer to the value.
 const char *findValue(const char *s, const char *e, const char *key) {
@@ -188,12 +220,39 @@ bool findVec(const char *s, const char *e, const char *key, Vec3 *out) {
   return true;
 }
 
+// Thresholds: absent or invalid means the config.h defaults (an invalid pair is logged).
+void onConfigThresholds(const char *s, const char *e) {
+  const char *tb, *te;
+  double lockAbove, unlockBelow;
+  Thresholds thr;
+  bool have = false;
+  if (findObject(s, e, "thresholds", &tb, &te)) {
+    if (findNumber(tb, te, "lockAbove", &lockAbove) && findNumber(tb, te, "unlockBelow", &unlockBelow) &&
+        Classifier::validThresholds((float)lockAbove, (float)unlockBelow)) {
+      thr = {(float)lockAbove, (float)unlockBelow};
+      have = true;
+    } else {
+      Serial.println("[thr] config/thresholds ignored: needs 0 < unlockBelow < lockAbove < 1");
+    }
+  }
+  const Thresholds &want = have ? thr : kDefaultThresholds;
+  if (want.lockAbove == classifier.lockAbove() && want.unlockBelow == classifier.unlockBelow()) {
+    // Same values already in use; just make sure NVS agrees (e.g. app values equal to defaults).
+    if (!have && prefs.isKey("thr")) prefs.remove("thr");
+    if (have && !prefs.isKey("thr")) prefs.putBytes("thr", &thr, sizeof(thr));
+    return;
+  }
+  applyThresholds(have ? &thr : nullptr, true);
+}
+
 void onConfig(const char *json) {
   const char *s = json, *e = json + strlen(json);
 
   double nonce = 0;
   findNumber(s, e, "liveNonce", &nonce);
   cloud::noteLiveNonce((uint32_t)nonce, millis());
+
+  onConfigThresholds(s, e);
 
   // The database is the source of truth: no complete calibration there means uncalibrated.
   const char *cb, *ce;
@@ -312,6 +371,7 @@ void setup() {
   Serial.printf("\n[boot] %s firmware %s\n", deviceId, FIRMWARE_VERSION);
 
   prefs.begin("door", false);
+  loadThresholds();
   loadCalibration();
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQ_HZ);

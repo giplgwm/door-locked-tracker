@@ -27,6 +27,10 @@ const firstReadingTimeout = Duration(seconds: 10);
 /// anything below 5 uT (MIN_CAL_SEPARATION_UT).
 const minGoodSeparationUt = 30.0;
 
+/// Threshold slider range and step, and the smallest gap kept between the two thresholds
+/// (the hysteresis band).
+const thresholdMin = 0.05, thresholdMax = 0.95, thresholdStep = 0.05;
+
 class CalibrateScreen extends StatefulWidget {
   const CalibrateScreen({super.key, required this.device});
 
@@ -41,6 +45,8 @@ enum _Target { unlocked, locked }
 class _CalibrateScreenState extends State<CalibrateScreen> {
   StreamSubscription<DatabaseEvent>? _liveSub;
   StreamSubscription<DatabaseEvent>? _lockSub;
+  StreamSubscription<DatabaseEvent>? _calSub;
+  StreamSubscription<DatabaseEvent>? _thrSub;
   Timer? _tick; // re-renders once a second so staleness and the refresh cap show up
 
   bool _firstLiveEvent = true; // the first event is whatever was left from the last session
@@ -58,11 +64,28 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
   bool _saving = false;
   String? _message;
 
+  // The calibration and thresholds the device is using (as stored in the database).
+  Vec3? _savedUnlocked, _savedLocked;
+  Thresholds? _savedThr; // null: none saved, the firmware uses its defaults
+  Thresholds? _editThr; // null: not edited, show the saved value
+  bool _savingThr = false;
+  String? _thrMessage;
+
   @override
   void initState() {
     super.initState();
     _liveSub = widget.device.live.onValue.listen(_onLive);
     _lockSub = widget.device.state.child('lock').onValue.listen(_onLock);
+    _calSub = widget.device.calibration.onValue.listen((e) {
+      final v = e.snapshot.value;
+      setState(() {
+        _savedUnlocked = v is Map ? Vec3.fromJson(v['unlocked']) : null;
+        _savedLocked = v is Map ? Vec3.fromJson(v['locked']) : null;
+      });
+    });
+    _thrSub = widget.device.thresholds.onValue.listen((e) {
+      setState(() => _savedThr = Thresholds.fromJson(e.snapshot.value));
+    });
     _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
     _bumpNonce();
   }
@@ -71,6 +94,8 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
   void dispose() {
     _liveSub?.cancel();
     _lockSub?.cancel();
+    _calSub?.cancel();
+    _thrSub?.cancel();
     _tick?.cancel();
     super.dispose();
   }
@@ -173,6 +198,40 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
       setState(() => _message = 'Saving failed: $e');
     } finally {
       if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Thresholds get _effectiveThr => _savedThr ?? Thresholds.defaults;
+  Thresholds get _shownThr => _editThr ?? _effectiveThr;
+
+  void _onThresholdsChanged(RangeValues v) {
+    // Snap to the step (the slider's divisions can leave float noise like 0.15000000000000002).
+    double snap(double x) => (x / thresholdStep).round() * thresholdStep;
+    final unlock = double.parse(snap(v.start).toStringAsFixed(2));
+    final lock = double.parse(snap(v.end).toStringAsFixed(2));
+    if (lock - unlock < thresholdStep - 1e-9) return; // keep a hysteresis band
+    setState(() {
+      _editThr = Thresholds(lock, unlock);
+      _thrMessage = null;
+    });
+  }
+
+  Future<void> _saveThresholds(Thresholds? thr) async {
+    setState(() {
+      _savingThr = true;
+      _thrMessage = null;
+    });
+    try {
+      if (thr == null) {
+        await widget.device.thresholds.remove();
+      } else {
+        await widget.device.thresholds.set(thr.toJson());
+      }
+      if (mounted) setState(() => _editThr = null);
+    } catch (e) {
+      if (mounted) setState(() => _thrMessage = 'Saving failed: $e');
+    } finally {
+      if (mounted) setState(() => _savingThr = false);
     }
   }
 
@@ -288,7 +347,78 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
             onPressed: sep != null && sep >= 5 && !_saving && _capturing == null ? _save : null,
             child: const Text('Save to device'),
           ),
+          const SizedBox(height: 32),
+          _thresholdsCard(theme),
         ],
+      ),
+    );
+  }
+
+  Widget _thresholdsCard(ThemeData theme) {
+    String pct(double t) => '${(t * 100).round()}%';
+    final shown = _shownThr;
+    final edited = _editThr != null && _editThr != _effectiveThr;
+
+    final haveCal = _savedUnlocked != null && _savedLocked != null;
+    final t = haveCal && _liveFresh ? _live!.positionBetween(_savedUnlocked!, _savedLocked!) : null;
+    final String position;
+    if (!haveCal) {
+      position = 'Save a calibration to see where the live reading sits.';
+    } else if (t == null) {
+      position = 'Live position: no live readings.';
+    } else {
+      final verdict = t > shown.lockAbove
+          ? 'locked'
+          : t < shown.unlockBelow
+              ? 'unlocked'
+              : 'in between (keeps the previous state)';
+      position = 'Live position: ${pct(t)}, $verdict';
+    }
+
+    double clamp(double v) => v.clamp(thresholdMin, thresholdMax).toDouble();
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Detection thresholds', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 4),
+          const Text(
+            'Position is 0% at the saved unlocked reading and 100% at the saved locked reading; '
+            'past 100% (magnet even closer) still counts as locked. The field grows sharply as '
+            'the magnet nears the sensor, so keep the locked cutoff well below 100% to catch '
+            'every lock. Between the two cutoffs the device keeps its previous state.',
+          ),
+          const SizedBox(height: 12),
+          Text(position, style: theme.textTheme.bodyLarge),
+          RangeSlider(
+            values: RangeValues(clamp(shown.unlockBelow), clamp(shown.lockAbove)),
+            min: thresholdMin,
+            max: thresholdMax,
+            divisions: ((thresholdMax - thresholdMin) / thresholdStep).round(),
+            labels: RangeLabels('Unlocked < ${pct(shown.unlockBelow)}', 'Locked > ${pct(shown.lockAbove)}'),
+            onChanged: _savingThr ? null : _onThresholdsChanged,
+          ),
+          Text(
+            'Unlocked below ${pct(shown.unlockBelow)} · locked above ${pct(shown.lockAbove)}'
+            '${!edited && _savedThr == null ? ' (defaults)' : ''}',
+          ),
+          if (_thrMessage != null) ...[
+            const SizedBox(height: 8),
+            Text(_thrMessage!, style: TextStyle(color: theme.colorScheme.error)),
+          ],
+          const SizedBox(height: 12),
+          Row(children: [
+            FilledButton.tonal(
+              onPressed: edited && !_savingThr ? () => _saveThresholds(_editThr) : null,
+              child: const Text('Save thresholds'),
+            ),
+            const SizedBox(width: 12),
+            TextButton(
+              onPressed: _savedThr != null && !_savingThr ? () => _saveThresholds(null) : null,
+              child: const Text('Use defaults'),
+            ),
+          ]),
+        ]),
       ),
     );
   }

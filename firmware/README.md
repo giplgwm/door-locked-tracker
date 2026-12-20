@@ -49,7 +49,7 @@ bytes, unless `DEVICE_ID` is set in `config.h`.
 
 | Path | When | Contents |
 |------|------|----------|
-| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.3.0"}` |
+| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.4.0"}` |
 | `lastSeen` | with every state write, and every 5 min | server timestamp (ms) |
 | `live` | ~4 Hz, only during a calibration session | `{"x": 112.43, "y": -35.10, "z": 48.77}` µT, smoothed |
 
@@ -64,6 +64,7 @@ The device reads `/devices/<deviceId>/config`, which the app writes:
     "locked":   {"x": 180.7, "y": 60.2, "z": -20.9},
     "savedAt": 1766200000000
   },
+  "thresholds": {"lockAbove": 0.3, "unlockBelow": 0.15},
   "liveNonce": 1766200000
 }
 ```
@@ -71,6 +72,8 @@ The device reads `/devices/<deviceId>/config`, which the app writes:
 - The calibration is stored in flash (NVS), so the device classifies correctly after a reboot
   even before it's back online. The database is the source of truth: removing the calibration
   there makes the device report `uncalibrated`.
+- `thresholds` is optional. Without it, or if it isn't `0 < unlockBelow < lockAbove < 1`, the
+  device uses the defaults in `config.h`. It's stored in NVS like the calibration.
 - Changing `liveNonce` opens a calibration session: `live` readings for 45 s. Each further
   change extends it by 45 s, but a session is cut off 5 min after it opened, and then
   changes are ignored for 15 min. The app bumps it when the calibrate screen opens, when the
@@ -81,14 +84,16 @@ The device reads `/devices/<deviceId>/config`, which the app writes:
 The reading is placed on the line from the unlocked reference (`t = 0`) to the locked
 reference (`t = 1`), using the full 3-D vector:
 
-- `t > 0.65` → locked, `t < 0.35` → unlocked. In between, it keeps the previous state
-  (hysteresis).
-- If the reading is far off that line, or well beyond either end, it reports `unknown`. That
-  happens when the magnet fell off or the lock is half-turned.
+- `t > 0.30` → locked, `t < 0.15` → unlocked by default. In between, it keeps the previous
+  state (hysteresis). Both cutoffs sit well below 1 because the field grows with roughly the
+  cube of how close the magnet is. The app's calibrate screen can change them.
+- `t` above 1 (magnet closer than at calibration) is still locked.
+- If the reading is far off that line, or well below the unlocked end (`t < −0.5`), it reports
+  `unknown`.
 - A new state must hold for 500 ms before it's reported (debounce).
 
 The serial monitor prints `t` and the off-line distance every 500 ms. Use them when mounting
 the sensor. If `OVERFLOW` appears, the magnet is too close for the sensor's range.
 
-Thresholds are in [include/config.h](include/config.h). The reasoning is in
+Default thresholds are in [include/config.h](include/config.h). The reasoning is in
 [DESIGN.md](../DESIGN.md#5-firmware-behaviour).

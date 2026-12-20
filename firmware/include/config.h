@@ -10,7 +10,7 @@
 #error "include/secrets.h is missing the Firebase settings added in firmware 2.0 - see include/secrets.example.h."
 #endif
 
-#define FIRMWARE_VERSION "2.3.0"
+#define FIRMWARE_VERSION "2.4.0"
 
 // Device identity. Leave empty to use "door-<last 3 MAC bytes>".
 #define DEVICE_ID ""
@@ -28,11 +28,14 @@
 #define SENSOR_RETRY_MS    5000  // how often to retry finding the sensor if it's missing
 
 // ---- Classification (see Classifier.h)
-// t = position of the reading along the unlocked(0) -> locked(1) line.
-#define LOCK_T_HIGH            0.65f  // becomes "locked" above this
-#define LOCK_T_LOW             0.35f  // becomes "unlocked" below this
-#define T_OUT_OF_RANGE_MARGIN  0.5f   // t < -0.5 or t > 1.5 -> "unknown"
-#define OFF_AXIS_MAX_FRACTION  0.5f   // off-line distance > 0.5 x |L-U| -> "unknown"
+// t = position of the reading along the unlocked(0) -> locked(1) line. Field strength falls
+// off with roughly the cube of the distance, so these sit well below the locked reading:
+// with the magnet 5.5" away unlocked and 1.5" locked, 0.30 is about 2.2" and 0.15 about 2.7".
+// Defaults only: the app can override both via config/thresholds (DESIGN.md 5.2).
+#define LOCK_T_HIGH            0.30f  // becomes "locked" above this
+#define LOCK_T_LOW             0.15f  // becomes "unlocked" below this
+#define T_MIN                  -0.5f  // t below this -> "unknown". No upper limit: past locked is locked.
+#define OFF_AXIS_MAX_FRACTION  0.5f   // off-line distance > 0.5 x |L-U| x max(1, t) -> "unknown"
 #define DEBOUNCE_MS            500    // a new state must hold this long before it's reported
 #define MIN_CAL_SEPARATION_UT  5.0f   // references closer than this are rejected
 

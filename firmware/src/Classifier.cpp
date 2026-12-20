@@ -33,6 +33,18 @@ bool Classifier::setReferences(const Vec3 &unlocked, const Vec3 &locked) {
   return true;
 }
 
+bool Classifier::validThresholds(float lockAbove, float unlockBelow) {
+  return unlockBelow > 0.0f && unlockBelow < lockAbove && lockAbove < 1.0f;  // false for NaN too
+}
+
+bool Classifier::setThresholds(float lockAbove, float unlockBelow) {
+  if (!validThresholds(lockAbove, unlockBelow)) return false;
+  // No state reset: the next sample is classified against the new values, through the debounce.
+  _lockAbove = lockAbove;
+  _unlockBelow = unlockBelow;
+  return true;
+}
+
 void Classifier::clearReferences() {
   _calibrated = false;
   if (_state != LockState::SensorError) _state = LockState::Uncalibrated;
@@ -49,13 +61,17 @@ LockState Classifier::classify(const Vec3 &v) {
   _lastT = t;
   _lastOffAxis = offAxis;
 
-  if (offAxis > OFF_AXIS_MAX_FRACTION * _axisLen) return LockState::Unknown;
-  if (t < -T_OUT_OF_RANGE_MARGIN || t > 1.0f + T_OUT_OF_RANGE_MARGIN) return LockState::Unknown;
+  // Past the locked reference the field keeps growing (roughly with 1/distance³), and any
+  // turn of the magnet's direction grows with it, so the off-line tolerance scales with t
+  // there. Up to t = 1 it's a fixed fraction of the calibrated separation.
+  if (offAxis > OFF_AXIS_MAX_FRACTION * _axisLen * fmaxf(1.0f, t)) return LockState::Unknown;
+  // Only a lower limit: a magnet closer than at calibration is more locked, not unknown.
+  if (t < T_MIN) return LockState::Unknown;
 
   // Hysteresis: once locked, stay locked until t drops below the low threshold, and
   // vice versa. From any other state, the middle band counts as unknown.
-  if (t > LOCK_T_HIGH) return LockState::Locked;
-  if (t < LOCK_T_LOW) return LockState::Unlocked;
+  if (t > _lockAbove) return LockState::Locked;
+  if (t < _unlockBelow) return LockState::Unlocked;
   if (_state == LockState::Locked || _state == LockState::Unlocked) return _state;
   return LockState::Unknown;
 }
