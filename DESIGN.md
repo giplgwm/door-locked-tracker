@@ -253,6 +253,11 @@ The full payload, an example and a C# `record` are in
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
 
+### 2026-12-19: Fixed typos in CLAUDE.md
+
+- Closed the bold on the first rule and corrected `DESIGN/md` to `DESIGN.md`. The rules
+  themselves are unchanged.
+
 ### 2026-12-19: SHA-256 repository, updated project rules, first push
 
 - Converted the local repository from SHA-1 to SHA-256 to match the GitHub repository, then
