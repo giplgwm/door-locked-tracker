@@ -1,0 +1,9 @@
+# PlatformIO
+firmware/.pio/
+firmware/.vscode/
+
+# Wi-Fi credentials / API key
+firmware/include/secrets.h
+
+# Local Claude Code settings
+.claude/settings.local.json
