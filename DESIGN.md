@@ -219,6 +219,13 @@ The full payload, an example and a C# `record` are in
   to `0` to see serial output on that port.
 - The code avoids APIs that changed between Arduino-ESP32 2.x and 3.x/4.x, such as
   `WiFi.onEvent` signatures and ambiguous `Wire.requestFrom` overloads, so it builds on either.
+- **The git repository uses SHA-256 object IDs**, because the GitHub repository
+  (`giplgwm/door-locked-tracker`) was created that way and Git can't push between hash
+  formats. Clones need a Git version with SHA-256 support, and some third-party tools don't
+  have it yet.
+- **Context7** is the required source for checking library and framework APIs before writing
+  code against them (rule in `CLAUDE.md`). It runs as an MCP server configured per user, so
+  its API key stays out of the repo.
 
 ## 8. Verification status
 
@@ -245,6 +252,16 @@ The full payload, an example and a C# `record` are in
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-19: SHA-256 repository, updated project rules, first push
+
+- Converted the local repository from SHA-1 to SHA-256 to match the GitHub repository, then
+  pushed it there. The initial commit's content, author and date are unchanged, but its ID
+  changed from `32b6745` (SHA-1) to `5d71935` (section 7).
+- Added two rules to `CLAUDE.md`: never *read* `secrets.h` (not just never commit it), so
+  Wi-Fi credentials don't end up in an AI session's transcript; and always verify external
+  library APIs with Context7 before generating code, because model training data can be out
+  of date.
 
 ### 2026-12-19: Initial firmware and repository
 
