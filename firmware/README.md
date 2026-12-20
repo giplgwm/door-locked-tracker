@@ -49,7 +49,7 @@ bytes, unless `DEVICE_ID` is set in `config.h`.
 
 | Path | When | Contents |
 |------|------|----------|
-| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.2.0"}` |
+| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.3.0"}` |
 | `lastSeen` | with every state write, and every 5 min | server timestamp (ms) |
 | `live` | ~4 Hz, only during a calibration session | `{"x": 112.43, "y": -35.10, "z": 48.77}` µT, smoothed |
 
@@ -71,8 +71,10 @@ The device reads `/devices/<deviceId>/config`, which the app writes:
 - The calibration is stored in flash (NVS), so the device classifies correctly after a reboot
   even before it's back online. The database is the source of truth: removing the calibration
   there makes the device report `uncalibrated`.
-- Changing `liveNonce` opens a calibration session: `live` readings for 45 s. The app bumps it
-  every 20 s while the calibrate screen is open.
+- Changing `liveNonce` opens a calibration session: `live` readings for 45 s. Each further
+  change extends it by 45 s, but a session is cut off 5 min after it opened, and then
+  changes are ignored for 15 min. The app bumps it when the calibrate screen opens, when the
+  lock state changes while it's open, and on a manual refresh.
 
 ## How it decides locked/unlocked
 

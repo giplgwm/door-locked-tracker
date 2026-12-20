@@ -11,7 +11,9 @@ const captureWindow = Duration(seconds: 2);
 /// Each new `config/liveNonce` makes the device send live readings for 45 s (firmware
 /// LIVE_SESSION_MS). The app bumps it only when this screen opens, when the lock state
 /// changes, and on a manual refresh. Nothing bumps it on a timer, so a screen left open
-/// can't keep the device streaming (DESIGN.md 5.9).
+/// can't keep the device streaming (DESIGN.md 5.9). The device also cuts a session off
+/// 5 min after it opened and then ignores bumps for 15 min (LIVE_SESSION_MAX_MS,
+/// LIVE_COOLDOWN_MS). The app can't see that, so the no-readings text mentions it.
 const maxManualRefreshes = 3;
 const manualRefreshWindow = Duration(minutes: 1);
 
@@ -126,7 +128,7 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
   bool get _liveFresh => _liveAt != null && DateTime.now().difference(_liveAt!) < liveStaleAfter;
 
   /// No fresh readings, and the last bump is too old to still be waiting for them: the
-  /// session ended (45 s after the bump) or the device didn't answer.
+  /// session ended (45 s after the bump), was cut off, or the device didn't answer.
   bool get _needsRefresh =>
       !_liveFresh && (_bumpedAt == null || DateTime.now().difference(_bumpedAt!) > firstReadingTimeout);
 
@@ -204,7 +206,9 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
           'z ${_live!.z.toStringAsFixed(1)}';
     } else if (_needsRefresh) {
       liveTitle = 'No live readings — tap refresh';
-      liveSubtitle = 'Each refresh gives about 45 s of readings. The device must be online.';
+      liveSubtitle = 'Each refresh gives about 45 s of readings. The device must be online. '
+          'It stops sending after 5 minutes in a row; if refresh does nothing, try again in '
+          '15 minutes.';
     } else {
       liveTitle = 'Waiting for live readings…';
       liveSubtitle = 'This can take a few seconds. The device must be online.';

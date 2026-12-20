@@ -77,4 +77,5 @@ every 7 days. The paid Apple Developer Program removes that limit and allows Tes
   and tap Capture, then do the same for locked, then Save to device. Each capture averages
   2 s of readings. The trash icon clears the calibration. The device sends live readings
   for about 45 s after the screen opens or the lock state changes; after that, tap the
-  refresh icon (at most 3 times a minute) to get more.
+  refresh icon (at most 3 times a minute) to get more. The device stops sending after
+  5 minutes in a row and then ignores refreshes for 15 minutes, so capture promptly.

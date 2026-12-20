@@ -39,7 +39,9 @@ uint32_t okCount();
 void publishState(LockState s);
 
 // The app bumps config/liveNonce to open or extend a calibration session. The first nonce
-// seen after boot is only remembered, so a reboot doesn't reopen an old session.
+// seen after boot is only remembered, so a reboot doesn't reopen an old session. A session
+// is cut off LIVE_SESSION_MAX_MS after it opened, however often it's bumped, and then no
+// session opens for LIVE_COOLDOWN_MS (DESIGN.md sections 5.4 and 5.9).
 void noteLiveNonce(uint32_t nonce, uint32_t now);
 bool liveActive(uint32_t now);
 // Remembers the latest smoothed reading; it's sent if a session is open and one is due.

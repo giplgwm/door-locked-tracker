@@ -68,11 +68,15 @@ uint32_t configFetchGen = 0;
 // heartbeat
 uint32_t nextHeartbeatMs = 0;
 
-// live
+// live (calibration sessions; DESIGN.md section 5.4)
 bool haveNonce = false;
 uint32_t lastNonce = 0;
 bool liveOn = false;
+uint32_t liveOpenedMs = 0;
 uint32_t liveUntilMs = 0;
+bool liveCapped = false;   // liveUntilMs is the hard cap, not 45 s after the latest bump
+bool coolingDown = false;  // a session was cut off; bumps open nothing until cooldownUntilMs
+uint32_t cooldownUntilMs = 0;
 uint32_t lastLiveMs = 0;
 bool haveLive = false;
 Vec3 latestLive{};
@@ -139,6 +143,15 @@ bool isErrorPayload(const char *p) {
   return strncmp(p, "null", 4) != 0 && strncmp(p, "true", 4) != 0 && strncmp(p, "false", 5) != 0;
 }
 
+// A stream event's payload is the raw SSE text ("event: put\ndata: {...}"), not JSON, so
+// isErrorPayload() would reject it. (It did in 2.2: every stream event was dropped, and
+// config changes never reached the device.) A rejected stream request is a plain HTTP
+// error reply, not SSE, so it still goes through isErrorPayload().
+bool isSseEvent(const char *p) {
+  while (isspace((unsigned char)*p)) p++;
+  return strncmp(p, "event:", 6) == 0;
+}
+
 void onAuthFailed() {
   lastResultError = true;
   if (authBackoff.waiting(millis())) return;  // one failure can arrive as both an event and an error
@@ -165,7 +178,7 @@ void onResult(AsyncResult &r) {
     return;
   }
   if (!r.available()) return;
-  if (isErrorPayload(r.c_str())) return;
+  if (!(uid == "stream" && isSseEvent(r.c_str())) && isErrorPayload(r.c_str())) return;
 
   if (uid == "stream") {
     RealtimeDatabaseResult &s = r.to<RealtimeDatabaseResult>();
@@ -257,6 +270,32 @@ void sendLive(uint32_t now) {
   db.set<object_t>(aClient, basePath + "/live", object_t(String(json)), onResult, inFlightUid);
 }
 
+unsigned long secs(uint32_t ms) { return (unsigned long)((ms + 999) / 1000); }
+
+// Ends a session whose time is up, and a cooldown whose time is up. A session that ran
+// into LIVE_SESSION_MAX_MS starts a cooldown, so a trigger that keeps bumping the nonce
+// gets at most 5 min on, 15 min off (DESIGN.md section 5.9). Times are taken from the
+// deadlines, not from `now`, so a late call (e.g. while offline) doesn't stretch them.
+void tickLive(uint32_t now) {
+  if (liveOn && reached(now, liveUntilMs)) {
+    liveOn = false;
+    if (liveCapped) {
+      coolingDown = true;
+      cooldownUntilMs = liveUntilMs + LIVE_COOLDOWN_MS;
+      Serial.printf("[cloud] calibration session cut off: open for the %lu s limit; "
+                    "new sessions blocked for %lu s\n",
+                    secs(LIVE_SESSION_MAX_MS), secs(cooldownUntilMs - now));
+    } else {
+      Serial.printf("[cloud] calibration session closed (%lu s since the last request)\n",
+                    secs(LIVE_SESSION_MS));
+    }
+  }
+  if (coolingDown && reached(now, cooldownUntilMs)) {
+    coolingDown = false;
+    Serial.println("[cloud] calibration cooldown over: the next nonce change opens a session");
+  }
+}
+
 }  // namespace
 
 void begin(const char *deviceId, ConfigHandler onConfig) {
@@ -285,20 +324,28 @@ void publishState(LockState s) {
 }
 
 void noteLiveNonce(uint32_t nonce, uint32_t now) {
+  tickLive(now);
   if (haveNonce && nonce != lastNonce) {
-    if (!liveOn) Serial.println("[cloud] calibration session opened");
-    liveOn = true;
-    liveUntilMs = now + LIVE_SESSION_MS;
+    if (coolingDown) {
+      Serial.printf("[cloud] calibration nonce ignored: cooling down after a cut-off, sessions can reopen in %lu s\n",
+                    secs(cooldownUntilMs - now));
+    } else {
+      const bool opening = !liveOn;
+      if (opening) liveOpenedMs = now;
+      const uint32_t capMs = liveOpenedMs + LIVE_SESSION_MAX_MS;
+      liveCapped = reached(now + LIVE_SESSION_MS, capMs);
+      liveUntilMs = liveCapped ? capMs : now + LIVE_SESSION_MS;
+      liveOn = true;
+      Serial.printf("[cloud] calibration session %s: ends in %lu s%s\n", opening ? "opened" : "extended",
+                    secs(liveUntilMs - now), liveCapped ? " (at the session limit)" : "");
+    }
   }
   haveNonce = true;
   lastNonce = nonce;
 }
 
 bool liveActive(uint32_t now) {
-  if (liveOn && reached(now, liveUntilMs)) {
-    liveOn = false;
-    Serial.println("[cloud] calibration session closed");
-  }
+  tickLive(now);
   return liveOn;
 }
 
@@ -320,6 +367,8 @@ void loop(uint32_t now) {
       requestBackoff.reset();
     }
   }
+
+  tickLive(now);  // so cut-offs and cooldown ends are logged on time, online or not
 
   if (!started) {
     if (!wifiUp) return;

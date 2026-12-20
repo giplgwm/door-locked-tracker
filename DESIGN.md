@@ -230,6 +230,27 @@ The app does the capture. The device only stores and applies the result.
    (`LIVE_SESSION_MS`), then stops; the screen then says "No live readings — tap refresh"
    instead of showing old values, and Capture is disabled. The first nonce seen after boot
    is only remembered, so a reboot doesn't reopen an old session.
+   - **Hard cap, enforced by the device.** Each nonce change extends the session by 45 s,
+     but never past **5 min after it opened** (`LIVE_SESSION_MAX_MS`). A session that hits
+     the cap is cut off, and for the next **15 min** (`LIVE_COOLDOWN_MS`) nonce changes are
+     remembered but open nothing. After the cooldown, the next change opens a session as
+     usual (the change that arrived during the cooldown doesn't, so the user refreshes
+     once more). A session that ends on its own (45 s without a bump) starts no cooldown.
+   - *Why a cooldown and not just a cap:* without one, a trigger that keeps bumping would
+     reopen a session straight after each cut-off: 5 min on, 0 off. With it, any trigger,
+     however fast, gets at most 5 min on per 20 min (25 %; cost in section 5.9).
+   - *Why 5 and 15 min:* a calibration takes about a minute (turn, capture 2 s, turn,
+     capture 2 s). Five minutes of continuous streaming means something keeps bumping, or
+     the user has wandered off. A 10 min cooldown would allow 33 % duty; 15 min holds a
+     runaway to 25 %, and a person who is cut off waits a quarter of an hour, once.
+   - *Why not a rolling budget* (e.g. 15 min of live time per hour): it bounds the cost the
+     same, but needs a usage history and is harder to explain on the app's screen. Cap plus
+     cooldown is two timestamps and one sentence.
+   - The app can't tell a cut-off from a session that ended (readings just stop), and a
+     refresh during the cooldown silently does nothing. Rather than add a database field,
+     the "No live readings" text says the device stops after 5 minutes in a row and to try
+     again in 15 minutes if refresh does nothing. Serial logs each open, extension, cut-off,
+     ignored nonce and the end of the cooldown.
 2. The user turns the lock to each position and taps Capture. The app averages 2 s of live
    readings (about 8 samples of the already-smoothed value). Capture is only enabled while
    readings are fresh (one within the last 3 s), and it averages only readings that arrive
@@ -299,6 +320,13 @@ The app does the capture. The device only stores and applies the result.
   back-off. A real RTDB reply is always JSON, so a payload that isn't, or that is RTDB's raw
   `{"error": …}` object, is ignored, and the error result that follows does the handling.
   The library doesn't expose the HTTP status on the result, so the payload is all we can check.
+  **Except stream events:** their payload is the raw SSE text (`event: put\ndata: {…}`),
+  which isn't JSON either. 2.2 dropped every one of them, and since only stream events
+  trigger a config fetch, the device never fetched `config` at all: new calibrations and
+  `liveNonce` bumps were ignored, and it kept classifying with the calibration in NVS.
+  Found on 2026-12-20 while testing the session cap. Since 2.3 a stream payload
+  that starts with `event:` is accepted; a rejected stream request is a plain HTTP error
+  reply, not SSE, so it is still filtered.
 - **Superseded:** the earlier plain HTTP POST + JSON to a LAN C# server, with an optional
   `X-Api-Key` and no TLS (see the decision log). TLS is now unavoidable, because traffic
   crosses the internet.
@@ -377,7 +405,8 @@ The real risks are runaway loops, not normal use:
 |---------|---------------------|-------|
 | Rules reject the device (e.g. empty `/allowedUsers`) | ~5 req/s × ~0.5 KB ≈ 6.5 GB/month, close to the limit by itself | Back-off (section 5.5): at the 5 min cap, ~1–2 MB/day |
 | Wrong device password | Sign-in every 5 s. Not database traffic, but it hammers Auth and can lock the account | Back-off |
-| Calibrate screen left open on a phone | If the app kept bumping `liveNonce`, the device would send `live` at 4 Hz: ~2 KB/s ≈ 5 GB/month | The app bumps only on open, on a lock-state change and on manual refresh (≤ 3/min), so an idle open screen streams for 45 s and stops (section 5.4). Not enforced by the device (section 9) |
+| Calibrate screen left open on a phone | If the app kept bumping `liveNonce`, the device would send `live` at 4 Hz: ~2 KB/s ≈ 5 GB/month | The app bumps only on open, on a lock-state change and on manual refresh (≤ 3/min), so an idle open screen streams for 45 s and stops (section 5.4) |
+| Anything that keeps bumping `liveNonce` (a flapping lock with the screen open, a buggy or old app build) | As above: ~5 GB/month from the device, ~6 GB with an app listening, ~60 % of the allowance | Device cap (section 5.4): at most 5 min on per 20 min, 25 % duty. Worst case ~1.3 GB/month from the device, ~1.6 GB with an app listening; with normal use, **~1.7 GB, about 17 % of 10 GB** |
 
 Check actual use in the console under Realtime Database → Usage. The profiler doesn't count
 network overhead.
@@ -407,7 +436,7 @@ Everything for one sensor lives under `/devices/<deviceId>/`. Examples are in
 | `lastSeen` | device | Server timestamp (ms) of the last write |
 | `live` | device | `{x, y, z}` in µT, only during a calibration session |
 | `config/calibration` | app | `{unlocked:{x,y,z}, locked:{x,y,z}, savedAt}` |
-| `config/liveNonce` | app | Any new integer opens or extends a calibration session |
+| `config/liveNonce` | app | Any new integer opens or extends a calibration session (capped at 5 min, then a 15 min cooldown; section 5.4) |
 
 ### Access rules
 
@@ -448,7 +477,7 @@ create accounts.
   from the command line.
 - First verified build: PlatformIO Core 6.2.0, `espressif32` platform 9.0.0, Arduino-ESP32
   core 4.0.0 (ESP-IDF 6.1.1), ESP32-S3 target. Firmware 2.0 (Firebase) uses 16% of RAM and
-  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%). TLS and FirebaseClient added about
+  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%; 2.3 is 89.9%). TLS and FirebaseClient added about
   175 KB. Our code builds with no warnings. FirebaseClient 2.2.15 emits one
   `-Wheader-guard` warning from its own `AccessToken.h`. It's harmless, and we don't patch
   the library.
@@ -484,24 +513,23 @@ create accounts.
 
 | What | Status |
 |------|--------|
-| Firmware compiles | ✅ 2026-12-20 (2.2, back-off). No warnings in our code. |
+| Firmware compiles | ✅ 2026-12-20 (2.3, session cap; 89.9% of the app partition). No warnings in our code. |
+| Calibration session cap | ✅ 2026-12-20 on hardware, with a test build (60 s cap, 30 s cooldown) and `liveNonce` bumped every ~18 s from the Firebase CLI: opened, extended up to the cap, cut off at 60 s, a bump during the cooldown ignored, reopened after it; `live` was being written during the reopened session. A single bump closed on its own after 45 s with no cooldown. The real 2.3.0 build then booted and opened a session on a bump. The 5/15 min values themselves weren't timed on hardware. |
 | Back-off | ✅ Stream back-off verified on hardware with a denied path. ⚠️ Sign-in back-off not yet tested on hardware. |
 | Runs on real hardware | ✅ 2026-12-20: boots, finds the QMC5883P at 0x2C, readings steady (~9 µT background). |
-| Firebase sign-in, stream, writes on hardware | ✅ 2026-12-20: sign-in, state write and config stream work; a calibration saved from the app arrived and was stored. |
+| Firebase sign-in, stream, writes on hardware | ✅ 2026-12-20: sign-in, state write and config stream work; a calibration saved from the app arrived and was stored (on 2.1). 2.2 broke config delivery (section 5.5); fixed in 2.3, where `liveNonce` changes arrive again. A calibration save on 2.3 not yet re-tested from the app. |
 | Status LED | ⚠️ Serial log shows `offline` → `online` as expected. The physical LED and the error pattern haven't been checked by eye yet. |
 | Classifier | Logic reviewed only. Not unit-tested or tested with a real lock. |
 | QMC5883P register values | Checked against 2 community drivers. Not yet checked against the QST datasheet or real hardware. |
-| Flutter app | ✅ 2026-12-20: `flutter analyze` clean, debug APK builds (Flutter 3.50.3 / Dart 3.14.3), including the on-demand live readings change. ❌ Not yet run on a phone, so the refresh cap and lock-change bump are untested. iOS not built (needs a Mac). |
+| Flutter app | ✅ 2026-12-20: `flutter analyze` clean, debug APK builds (Flutter 3.50.3 / Dart 3.14.3), including the on-demand live readings change and the session-cap hint. ❌ Not yet run on a phone, so the refresh cap and lock-change bump are untested. iOS not built (needs a Mac). |
 | Google sign-in | ⚠️ Configured (provider on, debug SHA-1/256 registered, OAuth clients in config, iOS URL scheme set). Not yet tried on a device. |
 
 ## 9. Open items
 
-- Optionally cap calibration sessions on the device too. The app no longer bumps
-  `liveNonce` on a timer (section 5.4), so a screen left open stops streaming after 45 s,
-  but the guard lives only in the app: a buggy or modified client, or a lock that keeps
-  flapping with the screen open, could still keep `live` going (~5 GB/month at 4 Hz,
-  section 5.9). For example, the device ends a session 10 min after it opened, whatever
-  the nonce does.
+- Run the session cap through a real calibration on a phone: check that the "No live
+  readings" hint is clear enough when a refresh lands in the cooldown. If people do hit it,
+  consider a device-written field (e.g. `liveBlockedUntil`) so the app can show a countdown.
+  Also re-test saving a calibration from the app on 2.3 (config delivery was broken in 2.2).
 - Test the sign-in back-off on hardware (wrong password), mindful of account lockout.
 - Run the app on an Android phone; build for iOS on a Mac.
 - Register a release signing key (and its SHA fingerprints) before distributing the APK
@@ -525,6 +553,26 @@ create accounts.
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-20: Device caps calibration sessions; stream events fixed (firmware 2.3)
+
+- **Calibration sessions are cut off 5 min after they open** (`LIVE_SESSION_MAX_MS`),
+  whatever `liveNonce` does. Bumps still extend a session by 45 s, but never past the cap.
+  After a cut-off, nonce changes open nothing for 15 min (`LIVE_COOLDOWN_MS`).
+- **Why:** the app bumps the nonce only when needed, but that guard lived only in the app.
+  A flapping lock with the screen open or a buggy or old build could still keep `live`
+  streaming at 4 Hz, ~5–6 GB/month, and on Spark going over 10 GB switches the database off.
+  A cap alone would let a runaway reopen a session right after each cut-off; the cooldown
+  holds any trigger to 25 % duty, worst case ~1.7 GB/month including normal use
+  (sections 5.4 and 5.9). A rolling budget would bound it the same but is harder to explain.
+- **App:** the "No live readings" text now says the device stops after 5 minutes in a row
+  and to try again in 15 minutes if refresh does nothing. No new database field.
+- **Fixed: 2.2 dropped every stream event.** The "rejected request looks like a success"
+  filter treated the raw SSE text as an error, so the device never fetched `config` and
+  ignored new calibrations and nonce bumps (section 5.5). Found because the first cap test
+  logged nothing. Stream payloads starting with `event:` are now accepted.
+- Serial logs each session open, extension, cut-off (with the limit), ignored nonce and the
+  end of the cooldown. Firmware 2.3.0. The section 9 item for a device-side cap is done.
 
 ### 2026-12-20: App asks for live readings only when needed
 
