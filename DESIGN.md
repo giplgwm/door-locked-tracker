@@ -419,8 +419,12 @@ Code: `firmware/src/StatusLed.cpp`; the state comes from `cloud::link()` and `ma
 | 60 ms blip every 2 s, plus a 60 ms flash per successful Firebase result | Online |
 | Slow blink, 1 Hz | Powered, not connected: no Wi-Fi, or Wi-Fi up and Firebase still connecting |
 | Fast blink, 5 Hz | Error: the latest Firebase result was an error (rejected, sign-in failed, stream cancelled), Firebase not ready 30 s after Wi-Fi came up (`CLOUD_CONNECT_GRACE_MS`), or the magnetometer is missing |
+| Steady on | Receiving a firmware update over Wi-Fi (section 5.10) |
 
-- **Priority: error > not connected > online.** A missing sensor is an error even with no
+- **Priority: updating > error > not connected > online.** The OTA start handler sets
+  "updating" directly, because the loop is blocked during the transfer. So `updateLed()`
+  re-applies its pattern every loop (a single-byte write), and a failed update can't leave
+  the LED stuck on. A missing sensor is an error even with no
   Wi-Fi, because it's the thing that needs a person.
 - **"Error" means the latest result failed, not "any recent error".** One success clears it, so
   a single dropped request doesn't hold the LED in error, while a persistent rejection (like
@@ -480,12 +484,54 @@ The real risks are runaway loops, not normal use:
 Check actual use in the console under Realtime Database → Usage. The profiler doesn't count
 network overhead.
 
+### 5.10 Firmware updates over Wi-Fi (OTA)
+
+Code: `firmware/src/Ota.cpp`; upload: `pio run -e ota -t upload` (`platformio.ini`,
+`scripts/ota_upload.py`). Added in 2.6, when the device was about to be mounted by the door.
+
+- **LAN push with ArduinoOTA, not a remote pull.** The PC uploads to the device on the home
+  network (espota, UDP invitation then TCP on port 3232); the device is found by mDNS as
+  `<deviceId>.local`.
+  - *Why not pull from a URL* (the device downloading an image named in `config`): the
+    binary has the Wi-Fi password and the device's Firebase password compiled in
+    (section 5.7), so it must never sit anywhere public, such as a public GitHub release.
+    Cloud Storage for Firebase now needs the paid Blaze plan. Private hosting would need a
+    token on the device. The PC that builds the firmware is on the same Wi-Fi anyway.
+  - *Cost:* updates need a PC at home. Fine for a door sensor.
+- **Password protected** (`OTA_PASSWORD` in `secrets.h`, required, at least 8 characters).
+  Without it, anyone on the Wi-Fi could flash the device. The core's auth is a SHA-256 /
+  PBKDF2 challenge, so the password doesn't cross the network. The upload script reads the
+  same define from `secrets.h` and passes `--auth`. One place, so the two can't disagree,
+  and it stays out of the committed `platformio.ini`. `OTA_UPLOAD_PORT` (optional) sets the
+  default address the same way.
+- **Rollback protection.** The prebuilt bootloader has app rollback enabled, so a new image
+  boots as "pending verify". Arduino-ESP32 normally confirms it during init. We override
+  `verifyRollbackLater()` to confirm it ourselves:
+  - **Confirmed** after 60 s on Wi-Fi (`OTA_CONFIRM_AFTER_MS`), or as soon as another OTA
+    starts. *Why that test:* what matters is that the device can still be reached for the
+    next update. Firebase isn't required: a firmware that breaks Firebase but keeps Wi-Fi
+    can be fixed over OTA. The 60 s catches crashes in the first exchanges after
+    connecting (sign-in, stream, first state write).
+  - **Rolled back** if it reboots before that: the bootloader sees an unconfirmed image and
+    boots the previous one. Also rolled back if it runs 5 min without confirming
+    (`OTA_ROLLBACK_AFTER_MS`), e.g. wrong Wi-Fi credentials in the new build.
+  - *Not covered:* a firmware that confirms and then misbehaves (a crash loop after the
+    first minute, broken sensing). That still needs a USB flash or another OTA.
+- **The update runs inside `ArduinoOTA.handle()`** and blocks the loop for the transfer
+  (a few seconds to tens of seconds). Sampling and Firebase stop; the device then reboots.
+  The LED shows steady on (section 5.8), driven by its timer.
+- **The listener starts once Wi-Fi first connects**, then lasts across reconnects (the UDP
+  socket is bound to any address; mDNS follows the interface).
+- **The partition table is never changed by OTA.** That's why the switch to
+  `min_spiffs.csv` (section 7) was made over USB before mounting.
+
 ### 5.7 Configuration and secrets
 
 - `include/config.h` is committed: pins, timings, and the default thresholds (the app can
   override the lock/unlock cutoffs, section 5.2).
 - `include/secrets.h` is **git-ignored** and holds the Wi-Fi SSID and password, the Firebase
-  Web API key and database URL, and the device's Firebase account. `include/secrets.example.h`
+  Web API key and database URL, the device's Firebase account, and the OTA password (plus an
+  optional OTA upload address; section 5.10). `include/secrets.example.h`
   is the committed template. The build stops with a clear `#error` if `secrets.h` is missing,
   or still has the pre-2.0 contents without the Firebase settings.
 - The Firebase **Web API key isn't a secret** (it identifies the project, and it ships in
@@ -548,7 +594,7 @@ create accounts.
   from the command line.
 - First verified build: PlatformIO Core 6.2.0, `espressif32` platform 9.0.0, Arduino-ESP32
   core 4.0.0 (ESP-IDF 6.1.1), ESP32-S3 target. Firmware 2.0 (Firebase) uses 16% of RAM and
-  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%; 2.3 is 89.9%; 2.4 and 2.5 are 90.0%). TLS and FirebaseClient added about
+  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%; 2.3 is 89.9%; 2.4 and 2.5 are 90.0%; 2.6 with OTA is 1.24 MB, 62.8% of the larger 1.875 MB partition it now has, see below). TLS and FirebaseClient added about
   175 KB. Our code builds with no warnings. FirebaseClient 2.2.15 emits one
   `-Wheader-guard` warning from its own `AccessToken.h`. It's harmless, and we don't patch
   the library.
@@ -557,14 +603,19 @@ create accounts.
   so the library's own translation units see them too.
 - **Flash size is overridden to 4 MB.** The `esp32-s3-devkitc-1` board definition
   assumes the 8 MB N8 module and its 8 MB partition table. Our board has 4 MB, so
-  `platformio.ini` sets `board_upload.flash_size = 4MB` and
-  `board_build.partitions = default.csv`. Without the override, the 8 MB size written into
-  the image header makes the chip boot-loop before `setup()` runs. `default.csv` is
-  Arduino-ESP32's standard 4 MB table: two 1.25 MB OTA app slots, SPIFFS and a coredump
-  partition. We kept OTA slots instead of using a bigger single-app table (`huge_app.csv`),
-  so OTA updates stay possible. The firmware fits with about 135 KB to spare. If it
-  outgrows 1.25 MB, switch to `min_spiffs.csv` (two ~1.9 MB OTA slots, smaller SPIFFS, which
-  we don't use) and record the trade-off here.
+  `platformio.ini` sets `board_upload.flash_size = 4MB` and a 4 MB partition table.
+  Without the override, the 8 MB size written into the image header makes the chip
+  boot-loop before `setup()` runs.
+- **Partition table: `min_spiffs.csv`** since 2.6: two 1.875 MB OTA app slots, a 128 KB
+  SPIFFS (unused) and a coredump partition. Until 2.5 it was `default.csv` (two 1.25 MB slots,
+  1.4 MB SPIFFS). OTA (section 5.10) took the firmware to 94.3% of a 1.25 MB slot, about 75 KB
+  left. The table can only be changed over USB, so we switched before the device was mounted,
+  rather than having to take it down later. NVS and otadata are at the same offsets in both
+  tables, so the stored calibration and thresholds survive the switch. Firmware 2.6 uses
+  62.8% of a slot. We never wanted a single-app table (`huge_app.csv`): it rules out OTA.
+- **Two environments:** `esp32-s3` (USB, the default) and `ota` (same build, uploaded over
+  Wi-Fi with espota; section 5.10). `ota` has its own build folder, so the first OTA build
+  compiles everything once more.
 - PlatformIO is installed in its own virtual environment at `~/.platformio/penv` (where the
   official installer puts it), not in the global Python packages.
 - **`ARDUINO_USB_CDC_ON_BOOT=1`** sends `Serial` to the S3's native USB port, which is
@@ -584,7 +635,8 @@ create accounts.
 
 | What | Status |
 |------|--------|
-| Firmware compiles | ✅ 2026-12-20 (2.5, overflow handling; 90.0% of the app partition). No warnings in our code. |
+| Firmware compiles | ✅ 2026-12-20 (2.6, OTA; both the `esp32-s3` and `ota` environments; 62.8% of the 1.875 MB app partition). No warnings in our code. |
+| OTA updates | ❌ Not yet tried on hardware: needs a USB flash of 2.6 first (it also writes the new partition table), then an OTA upload. Rollback not yet tested (e.g. an OTA of a build with a wrong Wi-Fi password should come back after 5 min). Checked so far: the upload script finds `OTA_PASSWORD` in `secrets.h`; the prebuilt S3 bootloader has rollback enabled. |
 | Calibration session cap | ✅ 2026-12-20 on hardware, with a test build (60 s cap, 30 s cooldown) and `liveNonce` bumped every ~18 s from the Firebase CLI: opened, extended up to the cap, cut off at 60 s, a bump during the cooldown ignored, reopened after it; `live` was being written during the reopened session. A single bump closed on its own after 45 s with no cooldown. The real 2.3.0 build then booted and opened a session on a bump. The 5/15 min values themselves weren't timed on hardware. |
 | Back-off | ✅ Stream back-off verified on hardware with a denied path. ⚠️ Sign-in back-off not yet tested on hardware. |
 | Runs on real hardware | ✅ 2026-12-20: boots, finds the QMC5883P at 0x2C, readings steady (~9 µT background). |
@@ -621,7 +673,9 @@ create accounts.
 - Push notifications (e.g. "left unlocked for 10 min") would need Cloud Functions, FCM, an
   APNs key and the Blaze plan.
 - Make the QMC5883P range configurable (2/8/12/30 G) in case the mounted magnet overflows ±8 G.
-- Consider OTA firmware updates once the device is mounted somewhere hard to reach.
+- Before mounting: flash 2.6 over USB (new partition table), then check an OTA upload
+  works (`pio run -e ota -t upload`) and that `.local` names resolve on the PC. Then test
+  rollback with a deliberately broken build (e.g. wrong Wi-Fi password).
 - If it ever runs on battery: deep sleep with wake-on-interrupt (DRDY or a threshold) and
   modem sleep. That changes the reporting design substantially.
 
@@ -630,6 +684,25 @@ create accounts.
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-20: Firmware updates over Wi-Fi; bigger app partitions (firmware 2.6)
+
+- **Why now:** the device is about to be mounted by the door, where USB is awkward.
+- **ArduinoOTA on the LAN**, password protected, uploaded with `pio run -e ota -t upload`.
+  A pull from a URL was rejected: the binary contains the Wi-Fi and device passwords, so it
+  can't be hosted publicly, and Firebase Storage needs the paid plan (section 5.10).
+- **`OTA_PASSWORD` is required in `secrets.h`**; `scripts/ota_upload.py` reads it (and the
+  optional `OTA_UPLOAD_PORT`) for the upload, so nothing secret goes into
+  `platformio.ini`. The local `secrets.h` got a random 32-character password.
+- **Rollback protection:** a new image must stay on Wi-Fi for 60 s (or receive another OTA)
+  to be confirmed. Otherwise the bootloader returns to the previous image after a reboot,
+  or the image rolls itself back after 5 min.
+- **Partition table `default.csv` → `min_spiffs.csv`** (app slots 1.25 → 1.875 MB). OTA put
+  the firmware at 94.3% of the old slot, and the table can only change over USB, so this
+  was the last easy moment (section 7). NVS is at the same address, so the calibration is
+  kept.
+- New LED pattern: steady on while an update is being received. `default_envs = esp32-s3`,
+  so a plain `pio run` still builds only the USB environment.
 
 ### 2026-12-20: Overflow counts as locked when unlocked was in range (firmware 2.5)
 

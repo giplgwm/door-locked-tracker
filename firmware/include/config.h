@@ -10,7 +10,12 @@
 #error "include/secrets.h is missing the Firebase settings added in firmware 2.0 - see include/secrets.example.h."
 #endif
 
-#define FIRMWARE_VERSION "2.5.0"
+#if !defined(OTA_PASSWORD)
+#error "include/secrets.h is missing OTA_PASSWORD (added in firmware 2.6) - see include/secrets.example.h."
+#endif
+static_assert(sizeof(OTA_PASSWORD) > 8, "OTA_PASSWORD must be at least 8 characters");
+
+#define FIRMWARE_VERSION "2.6.0"
 
 // Device identity. Leave empty to use "door-<last 3 MAC bytes>".
 #define DEVICE_ID ""
@@ -54,6 +59,11 @@
 
 // ---- Wi-Fi
 #define WIFI_RETRY_MS 10000
+
+// ---- OTA updates (see Ota.h). A new image is confirmed after this long on Wi-Fi...
+#define OTA_CONFIRM_AFTER_MS  60000
+// ...and rolls back to the previous image if it hasn't been confirmed this long after boot.
+#define OTA_ROLLBACK_AFTER_MS 300000
 
 // ---- Status LED: GPIO -> resistor (220-1k) -> LED anode, cathode -> GND. -1 disables.
 #define STATUS_LED_PIN        7

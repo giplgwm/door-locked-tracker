@@ -28,6 +28,8 @@ bool patternLevel(Pattern p, uint32_t now) {
       return now % 1000 < 500;
     case Pattern::Error:
       return now % 200 < 100;
+    case Pattern::Updating:
+      return true;
     case Pattern::Off:
       break;
   }
@@ -75,6 +77,8 @@ const char *patternName(Pattern p) {
       return "offline";
     case Pattern::Error:
       return "error";
+    case Pattern::Updating:
+      return "updating";
     case Pattern::Off:
       break;
   }

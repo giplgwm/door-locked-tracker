@@ -23,6 +23,7 @@ Status LED (optional): GPIO 7 → 220 Ω–1 kΩ resistor → LED anode (long le
 | Short blip every 2 s | Online: Wi-Fi and Firebase connected. An extra flash means a request just went through. |
 | Slow blink (1 per second) | On, but not connected: no Wi-Fi yet, or still connecting to Firebase |
 | Fast blink (5 per second) | Error: Firebase is rejecting the device (rules, allow-list, password), sign-in has failed for 30 s, or the magnetometer is missing |
+| Steady on | Receiving a firmware update over Wi-Fi |
 
 You can change the pins in [include/config.h](include/config.h). The firmware detects which
 chip your GY-271 carries: **QMC5883L** (0x0D, most common), **QMC5883P** (0x2C) or
@@ -34,13 +35,34 @@ saturate them.
 1. Set up Firebase: [firebase/README.md](../firebase/README.md).
 2. Install [PlatformIO](https://platformio.org/) (VS Code extension or `pip install platformio`).
 3. Copy `include/secrets.example.h` to `include/secrets.h`. Fill in your Wi-Fi details, the
-   Firebase Web API key and database URL, and the device's Firebase account.
-4. Build and flash: `pio run -t upload`. Then watch the output: `pio device monitor`.
+   Firebase Web API key and database URL, the device's Firebase account and an OTA password.
+4. Build and flash over USB: `pio run -t upload`. Then watch the output: `pio device monitor`.
    You should see `[cloud] started`, `[led] online`, then `[cloud] state -> uncalibrated`.
 5. Calibrate from the app.
 
 If the serial monitor stays blank, see the `ARDUINO_USB_CDC_ON_BOOT` note in
 [platformio.ini](platformio.ini).
+
+## Updating over Wi-Fi (OTA)
+
+Once a 2.6+ firmware has been flashed over USB, later updates can go over Wi-Fi from a PC
+on the same network:
+
+```
+pio run -e ota -t upload --upload-port door-xxxxxx.local
+```
+
+- The device's name is its ID (in the serial log, or under `/devices` in the database). If
+  `.local` names don't resolve on your PC, use the device's IP address (serial log
+  `[wifi] connected, ip=…`, or your router's client list).
+- Put `#define OTA_UPLOAD_PORT "door-xxxxxx.local"` in `secrets.h` to drop `--upload-port`.
+- The password is `OTA_PASSWORD` from `secrets.h`; the upload reads it from there.
+- The LED stays on during the transfer, then the device reboots into the new firmware.
+- **Rollback:** a new firmware has to stay on Wi-Fi for 1 minute to be kept. If it crashes
+  or reboots before that, or can't get onto Wi-Fi within 5 minutes, the device goes back
+  to the previous firmware by itself. The serial log says `[ota] new firmware confirmed`.
+- A USB flash is still needed to change the partition table (and after flashing anything
+  older than 2.6, which has no OTA).
 
 ## What the device writes
 
@@ -49,7 +71,7 @@ bytes, unless `DEVICE_ID` is set in `config.h`.
 
 | Path | When | Contents |
 |------|------|----------|
-| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.5.0"}` |
+| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.6.0"}` |
 | `lastSeen` | with every state write, and every 5 min | server timestamp (ms) |
 | `live` | ~4 Hz, only during a calibration session | `{"x": 112.43, "y": -35.10, "z": 48.77, "overflow": false}` µT, smoothed. `overflow` is true if any sample since the previous write exceeded the sensor's range; x/y/z are then the last in-range smoothed value. |
 

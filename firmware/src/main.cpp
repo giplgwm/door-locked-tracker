@@ -18,6 +18,7 @@
 #include "Classifier.h"
 #include "Cloud.h"
 #include "Magnetometer.h"
+#include "Ota.h"
 #include "StatusLed.h"
 #include "config.h"
 
@@ -359,19 +360,22 @@ void ensureWifi(uint32_t now) {
 
 // ------------------------------------------------------------------ status LED
 
-// Priority: error (sensor lost or Firebase failing) > offline (no Wi-Fi / still connecting)
-// > online.
+// Priority: updating > error (sensor lost or Firebase failing) > offline (no Wi-Fi / still
+// connecting) > online.
 void updateLed() {
   using statusled::Pattern;
   const cloud::Link link = cloud::link(millis());
   Pattern p;
-  if (!magOk || link == cloud::Link::Error) p = Pattern::Error;
+  if (ota::busy()) p = Pattern::Updating;
+  else if (!magOk || link == cloud::Link::Error) p = Pattern::Error;
   else if (link == cloud::Link::Online) p = Pattern::Online;
   else p = Pattern::Offline;
 
+  // Set every time (a single-byte write): the OTA start handler sets Updating directly, so
+  // after a failed update the LED must be put back even though `p` didn't change here.
+  statusled::set(p);
   if (p != ledPattern) {
     ledPattern = p;
-    statusled::set(p);
     Serial.printf("[led] %s\n", statusled::patternName(p));
   }
 
@@ -417,6 +421,7 @@ void setup() {
              (uint8_t)(mac >> 40));
   }
   Serial.printf("\n[boot] %s firmware %s\n", deviceId, FIRMWARE_VERSION);
+  ota::begin(deviceId);
 
   prefs.begin("door", false);
   loadThresholds();
@@ -441,6 +446,7 @@ void loop() {
   const Sample sample = sampleSensor(now);
   updateState(now, sample);
   ensureWifi(now);
+  ota::loop(now);
   cloud::loop(now);
   updateLed();
   printStatus(now);

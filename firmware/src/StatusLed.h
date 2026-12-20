@@ -8,9 +8,10 @@
 //   Online   short blip every 2 s, plus an extra flash for each successful Firebase request
 //   Offline  slow blink, 1 Hz: on, but no Wi-Fi yet / Firebase not connected yet
 //   Error    fast blink, 5 Hz: Firebase rejecting us, sign-in failing, or sensor lost
+//   Updating steady on: receiving a firmware update over the air
 namespace statusled {
 
-enum class Pattern : uint8_t { Off, Online, Offline, Error };
+enum class Pattern : uint8_t { Off, Online, Offline, Error, Updating };
 
 void begin(int pin, bool activeLow);  // pin < 0 disables the LED
 void set(Pattern p);
