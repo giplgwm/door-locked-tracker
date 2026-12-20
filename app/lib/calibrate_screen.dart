@@ -8,10 +8,18 @@ import 'device.dart';
 /// How long readings are averaged for one capture.
 const captureWindow = Duration(seconds: 2);
 
-/// Re-sent while this screen is open. The device keeps sending live readings for 45 s
-/// after each bump (firmware LIVE_SESSION_MS), so the session ends by itself if the app
-/// goes away.
-const nonceInterval = Duration(seconds: 20);
+/// Each new `config/liveNonce` makes the device send live readings for 45 s (firmware
+/// LIVE_SESSION_MS). The app bumps it only when this screen opens, when the lock state
+/// changes, and on a manual refresh. Nothing bumps it on a timer, so a screen left open
+/// can't keep the device streaming (DESIGN.md 5.9).
+const maxManualRefreshes = 3;
+const manualRefreshWindow = Duration(minutes: 1);
+
+/// Readings older than this count as stale.
+const liveStaleAfter = Duration(seconds: 3);
+
+/// After a bump, how long to wait for the first reading before suggesting a refresh.
+const firstReadingTimeout = Duration(seconds: 10);
 
 /// Separations below this make the classification fragile. The device itself rejects
 /// anything below 5 uT (MIN_CAL_SEPARATION_UT).
@@ -30,11 +38,17 @@ enum _Target { unlocked, locked }
 
 class _CalibrateScreenState extends State<CalibrateScreen> {
   StreamSubscription<DatabaseEvent>? _liveSub;
-  Timer? _nonceTimer;
+  StreamSubscription<DatabaseEvent>? _lockSub;
+  Timer? _tick; // re-renders once a second so staleness and the refresh cap show up
 
   bool _firstLiveEvent = true; // the first event is whatever was left from the last session
   Vec3? _live;
   DateTime? _liveAt;
+
+  bool _firstLockEvent = true; // the first event is the current state, not a change
+  Object? _lock;
+  DateTime? _bumpedAt;
+  final List<DateTime> _manualRefreshes = [];
 
   _Target? _capturing;
   final List<Vec3> _captureBuf = [];
@@ -46,20 +60,53 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
   void initState() {
     super.initState();
     _liveSub = widget.device.live.onValue.listen(_onLive);
+    _lockSub = widget.device.state.child('lock').onValue.listen(_onLock);
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
     _bumpNonce();
-    _nonceTimer = Timer.periodic(nonceInterval, (_) => _bumpNonce());
   }
 
   @override
   void dispose() {
     _liveSub?.cancel();
-    _nonceTimer?.cancel();
+    _lockSub?.cancel();
+    _tick?.cancel();
     super.dispose();
   }
 
   void _bumpNonce() {
     // Any new value opens/extends the session; seconds since epoch is unique enough.
-    widget.device.liveNonce.set(DateTime.now().millisecondsSinceEpoch ~/ 1000);
+    // Two bumps in the same second write the same value, which is fine: the session that
+    // the first one opened is still running.
+    final now = DateTime.now();
+    _bumpedAt = now;
+    widget.device.liveNonce.set(now.millisecondsSinceEpoch ~/ 1000);
+  }
+
+  void _onLock(DatabaseEvent e) {
+    final lock = e.snapshot.value;
+    if (_firstLockEvent) {
+      _firstLockEvent = false;
+    } else if (lock != _lock) {
+      _bumpNonce(); // the user is turning the lock: make sure readings are flowing
+    }
+    _lock = lock;
+  }
+
+  /// When the next manual refresh is allowed, or null if it is allowed now.
+  DateTime? get _refreshAvailableAt {
+    final cutoff = DateTime.now().subtract(manualRefreshWindow);
+    _manualRefreshes.removeWhere((t) => t.isBefore(cutoff));
+    if (_manualRefreshes.length < maxManualRefreshes) return null;
+    return _manualRefreshes.first.add(manualRefreshWindow);
+  }
+
+  void _refresh() {
+    if (_refreshAvailableAt != null) return;
+    setState(() {
+      _manualRefreshes.add(DateTime.now());
+      _message = null;
+    });
+    _bumpNonce();
   }
 
   void _onLive(DatabaseEvent e) {
@@ -76,7 +123,12 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
     });
   }
 
-  bool get _liveFresh => _liveAt != null && DateTime.now().difference(_liveAt!) < const Duration(seconds: 3);
+  bool get _liveFresh => _liveAt != null && DateTime.now().difference(_liveAt!) < liveStaleAfter;
+
+  /// No fresh readings, and the last bump is too old to still be waiting for them: the
+  /// session ended (45 s after the bump) or the device didn't answer.
+  bool get _needsRefresh =>
+      !_liveFresh && (_bumpedAt == null || DateTime.now().difference(_bumpedAt!) > firstReadingTimeout);
 
   Future<void> _capture(_Target target) async {
     setState(() {
@@ -88,7 +140,9 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
     if (!mounted) return;
     setState(() {
       if (_captureBuf.length < 3) {
-        _message = 'Not enough live readings arrived. Is the device online?';
+        // Only readings that arrived during the window are in the buffer, so old values
+        // can't be averaged. Few readings means the session ended or the device is offline.
+        _message = 'Not enough live readings arrived. Tap refresh and try again. Is the device online?';
       } else {
         final avg = Vec3.average(_captureBuf);
         if (target == _Target.unlocked) {
@@ -139,11 +193,32 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final sep = (_unlocked != null && _locked != null) ? _unlocked!.distanceTo(_locked!) : null;
+    final refreshAt = _refreshAvailableAt;
+    final refreshIn = refreshAt == null ? null : refreshAt.difference(DateTime.now()).inSeconds + 1;
+    final onRefresh = refreshAt == null ? _refresh : null;
+
+    final String liveTitle, liveSubtitle;
+    if (_liveFresh) {
+      liveTitle = '|B| = ${_live!.magnitude.toStringAsFixed(1)} µT';
+      liveSubtitle = 'x ${_live!.x.toStringAsFixed(1)}   y ${_live!.y.toStringAsFixed(1)}   '
+          'z ${_live!.z.toStringAsFixed(1)}';
+    } else if (_needsRefresh) {
+      liveTitle = 'No live readings — tap refresh';
+      liveSubtitle = 'Each refresh gives about 45 s of readings. The device must be online.';
+    } else {
+      liveTitle = 'Waiting for live readings…';
+      liveSubtitle = 'This can take a few seconds. The device must be online.';
+    }
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Calibrate'),
         actions: [
+          IconButton(
+            tooltip: refreshIn == null ? 'Refresh live readings' : 'Refresh available in $refreshIn s',
+            icon: const Icon(Icons.refresh),
+            onPressed: onRefresh,
+          ),
           IconButton(tooltip: 'Clear calibration', icon: const Icon(Icons.delete_outline), onPressed: _reset),
         ],
       ),
@@ -151,16 +226,26 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
         padding: const EdgeInsets.all(24),
         children: [
           Card(
-            child: ListTile(
-              leading: Icon(_liveFresh ? Icons.sensors : Icons.sensors_off),
-              title: Text(_live == null
-                  ? 'Waiting for live readings…'
-                  : '|B| = ${_live!.magnitude.toStringAsFixed(1)} µT'),
-              subtitle: Text(_live == null
-                  ? 'This can take a few seconds. The device must be online.'
-                  : 'x ${_live!.x.toStringAsFixed(1)}   y ${_live!.y.toStringAsFixed(1)}   '
-                      'z ${_live!.z.toStringAsFixed(1)}${_liveFresh ? '' : '   (stale)'}'),
-            ),
+            child: Column(children: [
+              ListTile(
+                leading: Icon(_liveFresh ? Icons.sensors : Icons.sensors_off),
+                title: Text(liveTitle),
+                subtitle: Text(liveSubtitle),
+              ),
+              if (_needsRefresh)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: Row(children: [
+                    FilledButton.tonalIcon(
+                      onPressed: onRefresh,
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('Refresh'),
+                    ),
+                    const SizedBox(width: 16),
+                    if (refreshIn != null) Expanded(child: Text('Available again in $refreshIn s')),
+                  ]),
+                ),
+            ]),
           ),
           const SizedBox(height: 24),
           _Step(

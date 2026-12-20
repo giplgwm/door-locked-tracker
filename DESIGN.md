@@ -223,12 +223,17 @@ The device writes **only on a state change, plus a heartbeat**.
 
 The app does the capture. The device only stores and applies the result.
 
-1. The app's calibrate screen writes a new `config/liveNonce` every 20 s. When the device
-   sees the nonce change, it sends `live` readings for 45 s (`LIVE_SESSION_MS`). The session
-   ends by itself if the app goes away. The first nonce seen after boot is only remembered,
-   so a reboot doesn't reopen an old session.
+1. The app's calibrate screen writes a new `config/liveNonce` when it opens, when the
+   device's `state/lock` changes while it's open (the user is turning the lock), and when the
+   user taps refresh (at most 3 manual refreshes per rolling minute). Nothing bumps it on a
+   timer. When the device sees the nonce change, it sends `live` readings for 45 s
+   (`LIVE_SESSION_MS`), then stops; the screen then says "No live readings — tap refresh"
+   instead of showing old values, and Capture is disabled. The first nonce seen after boot
+   is only remembered, so a reboot doesn't reopen an old session.
 2. The user turns the lock to each position and taps Capture. The app averages 2 s of live
-   readings (about 8 samples of the already-smoothed value).
+   readings (about 8 samples of the already-smoothed value). Capture is only enabled while
+   readings are fresh (one within the last 3 s), and it averages only readings that arrive
+   during the 2 s window; with fewer than 3 it fails and asks for a refresh.
 3. The app writes `config/calibration` = `{unlocked, locked}`. The device's stream fires, the
    device fetches `config`, stores the vectors in NVS (`Preferences`, namespace `door`) and
    re-classifies.
@@ -372,7 +377,7 @@ The real risks are runaway loops, not normal use:
 |---------|---------------------|-------|
 | Rules reject the device (e.g. empty `/allowedUsers`) | ~5 req/s × ~0.5 KB ≈ 6.5 GB/month, close to the limit by itself | Back-off (section 5.5): at the 5 min cap, ~1–2 MB/day |
 | Wrong device password | Sign-in every 5 s. Not database traffic, but it hammers Auth and can lock the account | Back-off |
-| Calibrate screen left open on a phone | The app bumps `liveNonce` every 20 s indefinitely, so the device sends `live` at 4 Hz: ~2 KB/s ≈ 5 GB/month | **None yet** (section 9) |
+| Calibrate screen left open on a phone | If the app kept bumping `liveNonce`, the device would send `live` at 4 Hz: ~2 KB/s ≈ 5 GB/month | The app bumps only on open, on a lock-state change and on manual refresh (≤ 3/min), so an idle open screen streams for 45 s and stops (section 5.4). Not enforced by the device (section 9) |
 
 Check actual use in the console under Realtime Database → Usage. The profiler doesn't count
 network overhead.
@@ -486,14 +491,17 @@ create accounts.
 | Status LED | ⚠️ Serial log shows `offline` → `online` as expected. The physical LED and the error pattern haven't been checked by eye yet. |
 | Classifier | Logic reviewed only. Not unit-tested or tested with a real lock. |
 | QMC5883P register values | Checked against 2 community drivers. Not yet checked against the QST datasheet or real hardware. |
-| Flutter app | ✅ 2026-12-20: `flutter analyze` clean, debug APK builds (Flutter 3.50.3 / Dart 3.14.3). ❌ Not yet run on a phone. iOS not built (needs a Mac). |
+| Flutter app | ✅ 2026-12-20: `flutter analyze` clean, debug APK builds (Flutter 3.50.3 / Dart 3.14.3), including the on-demand live readings change. ❌ Not yet run on a phone, so the refresh cap and lock-change bump are untested. iOS not built (needs a Mac). |
 | Google sign-in | ⚠️ Configured (provider on, debug SHA-1/256 registered, OAuth clients in config, iOS URL scheme set). Not yet tried on a device. |
 
 ## 9. Open items
 
-- Cap calibration sessions, so a calibrate screen left open can't stream `live` at 4 Hz for
-  days (~5 GB/month, section 5.9). For example, the device ends a session 10 min after it
-  opened, whatever the nonce does.
+- Optionally cap calibration sessions on the device too. The app no longer bumps
+  `liveNonce` on a timer (section 5.4), so a screen left open stops streaming after 45 s,
+  but the guard lives only in the app: a buggy or modified client, or a lock that keeps
+  flapping with the screen open, could still keep `live` going (~5 GB/month at 4 Hz,
+  section 5.9). For example, the device ends a session 10 min after it opened, whatever
+  the nonce does.
 - Test the sign-in back-off on hardware (wrong password), mindful of account lockout.
 - Run the app on an Android phone; build for iOS on a Mac.
 - Register a release signing key (and its SHA fingerprints) before distributing the APK
@@ -517,6 +525,24 @@ create accounts.
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-20: App asks for live readings only when needed
+
+- **The calibrate screen no longer bumps `config/liveNonce` every 20 s.** It bumps once on
+  open, when `state/lock` changes while the screen is open (the initial value delivered on
+  subscription doesn't count), and on a manual refresh (new refresh icon in the app bar, and
+  a Refresh button when readings are stale), capped at 3 per rolling minute; the control is
+  disabled with a countdown when capped. Automatic bumps don't count toward the cap.
+- **Why:** a screen left open kept the device streaming `live` at 4 Hz forever, about
+  5 GB/month of the 10 GB Spark allowance (section 5.9). Now an idle open screen costs one
+  45 s session. A lock-state change is the moment readings are needed anyway: the user is
+  turning the lock to capture it.
+- **Stale readings are no longer shown.** The screen re-renders once a second; when there's
+  no reading from the last 3 s it shows "No live readings — tap refresh" (or "Waiting…" for
+  10 s after a bump) instead of the last values, and Capture stays disabled. Capture already
+  averaged only readings received during its 2 s window.
+- No firmware change. A device-side session cap stays in section 9 as optional
+  defence-in-depth.
 
 ### 2026-12-20: Back-off on Firebase failures; free-plan budget (firmware 2.2)
 
