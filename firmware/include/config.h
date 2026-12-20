@@ -10,7 +10,7 @@
 #error "include/secrets.h is missing the Firebase settings added in firmware 2.0 - see include/secrets.example.h."
 #endif
 
-#define FIRMWARE_VERSION "2.1.0"
+#define FIRMWARE_VERSION "2.2.0"
 
 // Device identity. Leave empty to use "door-<last 3 MAC bytes>".
 #define DEVICE_ID ""
@@ -38,7 +38,8 @@
 
 // ---- Cloud (Firebase Realtime Database)
 #define HEARTBEAT_INTERVAL_MS 300000  // lastSeen refresh when nothing changes (5 min)
-#define RETRY_INTERVAL_MS     2000    // back-off after a failed write
+#define BACKOFF_MIN_MS        2000    // first retry after a Firebase failure...
+#define BACKOFF_MAX_MS        300000  // ...doubling per consecutive failure, up to 5 min
 #define OP_TIMEOUT_MS         15000   // give up waiting for a request's result
 #define LIVE_INTERVAL_MS      250     // live readings rate during calibration (4 Hz)
 #define LIVE_SESSION_MS       45000   // a calibration session ends this long after the last nonce bump

@@ -209,8 +209,9 @@ The device writes **only on a state change, plus a heartbeat**.
 | `lastSeen` | 5 min with no other write (`HEARTBEAT_INTERVAL_MS`) | Lets the app tell "door untouched" apart from "device dead". The app shows offline after 15 min (3 missed heartbeats). It was 10 s on the LAN design; a cloud write every 10 s would be wasteful, and nobody needs second-level liveness for a door. |
 | `live` | ~4 Hz, only during a calibration session | The app averages these to capture reference vectors. |
 
-- **Latest value wins: retry every 2 s, with no queue.** Only the *current* state matters.
+- **Latest value wins, retried with back-off, no queue.** Only the *current* state matters.
   If the state changes again while a write is failing, the newer state is sent instead.
+  Retries back off exponentially (section 5.5, "Back-off").
 - **One request at a time** on the normal connection, in priority order: state, config
   fetch, live, heartbeat. Results are easy to attribute, and a slow network can't pile up
   requests.
@@ -262,6 +263,37 @@ The app does the capture. The device only stores and applies the result.
 - **Requests are asynchronous**, but the TLS handshake on (re)connect blocks the loop for up to
   about 1 s. Sampling pauses during that time. The debounce timer runs on `millis()`, so it isn't
   thrown off by the pause.
+- **Back-off on every kind of failure.** Sign-in, the config stream and our own requests
+  each have an exponential back-off: 2 s after the first failure, doubling per consecutive
+  failure, capped at 5 min (`BACKOFF_MIN_MS`/`BACKOFF_MAX_MS`). A success resets it, and so
+  does a Wi-Fi reconnect (failures cut off by a drop say nothing about Firebase).
+  - *Why it's needed:* the library re-sends a rejected stream request on its very next loop.
+    With an empty `/allowedUsers` that was ~5 requests a second, forever, and every byte
+    counts against the free plan (section 5.9). Sign-in failures are retried every 5 s by
+    the library, and our writes used a fixed 2 s retry.
+  - *Three back-offs, not one:* the three fail for different reasons (password, rules,
+    network) and recover at different times. A rejected stream shouldn't hold up state writes
+    that the rules allow.
+  - *Stream:* on an error, `cancel` or `auth_revoked`, we cancel the request
+    (`streamClient.stopAsync("stream")`) and re-subscribe after the back-off. The stream is
+    first opened once sign-in has finished, not before.
+  - *Sign-in:* during the back-off we skip `app.loop()` and `app.ready()`, because both drive
+    the library's sign-in state machine and it would retry on its own 5 s schedule. Nothing
+    else can work without a token anyway. The library's 5 s minimum still applies on top.
+  - *Requests:* one shared back-off for state, config, heartbeat and live. The failed item
+    stays due and goes out once the back-off expires.
+  - *No jitter:* there's one device, so there's no crowd of clients to spread out.
+  - Verified on hardware (2026-12-20) by pointing the stream at a path the rules deny:
+    re-subscribes after 2, 4, 8, … 128 s, LED stays on error. The sign-in back-off is not
+    yet tested on hardware: that needs a wrong password, and repeated failed sign-ins can
+    get the account temporarily locked.
+- **A rejected request first looks like a success.** The library hands over the response body
+  as data *before* it reports the HTTP status, so a 401 arrives first as an "available"
+  result whose payload is the bare text `Permission denied`, then as an error. Until 2.2 that
+  counted as a success (a rejected state write logged `state -> …`), and it reset the
+  back-off. A real RTDB reply is always JSON, so a payload that isn't, or that is RTDB's raw
+  `{"error": …}` object, is ignored, and the error result that follows does the handling.
+  The library doesn't expose the HTTP status on the result, so the payload is all we can check.
 - **Superseded:** the earlier plain HTTP POST + JSON to a LAN C# server, with an optional
   `X-Api-Key` and no TLS (see the decision log). TLS is now unavoidable, because traffic
   crosses the internet.
@@ -303,6 +335,47 @@ Code: `firmware/src/StatusLed.cpp`; the state comes from `cloud::link()` and `ma
   loop only sets the pattern (single-byte `volatile` writes).
 - **`uncalibrated` is not an error** for the LED: it's a normal step of setup, and the app
   shows it.
+
+### 5.9 Free-plan budget (Firebase Spark)
+
+The project must stay on the free Spark plan. On Spark, going over a limit doesn't cost
+money: **the database is switched off for the rest of the month.** Realtime Database limits:
+100 simultaneous connections, 1 GB stored, **10 GB downloaded per month**. Billed downloads
+include HTTP headers and TLS overhead, about 3.5 KB per new TLS connection, not just the
+payload. Figures checked 2026-12-20 against firebase.google.com/pricing and the RTDB billing
+docs.
+
+Estimate for normal use (worst case: every 5-minute heartbeat needs a new TLS connection):
+
+| Traffic | Volume | Per month |
+|---------|--------|-----------|
+| Device heartbeat: 288/day × (~0.5 KB reply + ~4 KB handshake) | ~1.4 MB/day | ~40 MB |
+| Stream keep-alive events (server sends one every 30 s, ~60 B with TLS framing) | ~0.2 MB/day | ~6 MB |
+| Stream reconnect at each token refresh (every 50 min) | ~0.15 MB/day | ~5 MB |
+| State changes (~10/day) | ~0.05 MB/day | ~2 MB |
+| App: ~20 opens/day × ~10 KB (connection + `state` + `lastSeen`) | ~0.2 MB/day | ~6 MB |
+| Calibration: device `live` replies ~2 KB/s, app ~0.4 KB/s; 5 min ≈ 0.7 MB | rare | ~1 MB |
+| **Total** | | **~60 MB, under 1% of 10 GB** |
+
+- **Connections:** the device holds 1 (stream) plus a short-lived REST connection; each open
+  app holds 1. A handful, out of 100.
+- **Storage:** under 2 KB, out of 1 GB.
+- **Auth:** email/password and Google sign-in are free; Spark's daily-active-user cap (3,000)
+  is far above 1 device + a few people. Token refreshes go to Google's token service, not
+  the database, so they don't count toward the 10 GB.
+- **The app listens to `state` and `lastSeen` only**, not the whole device node, so `live`
+  traffic and config never reach the status screen.
+
+The real risks are runaway loops, not normal use:
+
+| Failure | Cost without a guard | Guard |
+|---------|---------------------|-------|
+| Rules reject the device (e.g. empty `/allowedUsers`) | ~5 req/s × ~0.5 KB ≈ 6.5 GB/month, close to the limit by itself | Back-off (section 5.5): at the 5 min cap, ~1–2 MB/day |
+| Wrong device password | Sign-in every 5 s. Not database traffic, but it hammers Auth and can lock the account | Back-off |
+| Calibrate screen left open on a phone | The app bumps `liveNonce` every 20 s indefinitely, so the device sends `live` at 4 Hz: ~2 KB/s ≈ 5 GB/month | **None yet** (section 9) |
+
+Check actual use in the console under Realtime Database → Usage. The profiler doesn't count
+network overhead.
 
 ### 5.7 Configuration and secrets
 
@@ -406,7 +479,8 @@ create accounts.
 
 | What | Status |
 |------|--------|
-| Firmware compiles | ✅ 2026-12-20 (2.1, status LED). No warnings in our code. |
+| Firmware compiles | ✅ 2026-12-20 (2.2, back-off). No warnings in our code. |
+| Back-off | ✅ Stream back-off verified on hardware with a denied path. ⚠️ Sign-in back-off not yet tested on hardware. |
 | Runs on real hardware | ✅ 2026-12-20: boots, finds the QMC5883P at 0x2C, readings steady (~9 µT background). |
 | Firebase sign-in, stream, writes on hardware | ✅ 2026-12-20: sign-in, state write and config stream work; a calibration saved from the app arrived and was stored. |
 | Status LED | ⚠️ Serial log shows `offline` → `online` as expected. The physical LED and the error pattern haven't been checked by eye yet. |
@@ -417,8 +491,10 @@ create accounts.
 
 ## 9. Open items
 
-- When Firebase rejects the device, FirebaseClient retries the stream about 5 times a second,
-  each time with a new TLS connection, and floods the serial log. Add a back-off.
+- Cap calibration sessions, so a calibrate screen left open can't stream `live` at 4 Hz for
+  days (~5 GB/month, section 5.9). For example, the device ends a session 10 min after it
+  opened, whatever the nonce does.
+- Test the sign-in back-off on hardware (wrong password), mindful of account lockout.
 - Run the app on an Android phone; build for iOS on a Mac.
 - Register a release signing key (and its SHA fingerprints) before distributing the APK
   beyond debug installs.
@@ -441,6 +517,22 @@ create accounts.
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-20: Back-off on Firebase failures; free-plan budget (firmware 2.2)
+
+- **Exponential back-off** (2 s doubling to 5 min) for sign-in, the config stream and our
+  requests, replacing the library's immediate stream re-send, its 5 s sign-in retry and our
+  fixed 2 s write retry. The stream is now cancelled and re-subscribed by our code
+  (section 5.5).
+- **Fixed: rejected requests counted as successes.** The library delivers the error text as
+  data before the error itself; such payloads are now ignored. Found while testing the
+  back-off, which kept resetting. It's also why the first hardware run logged
+  `state -> uncalibrated` for a write that was then rejected.
+- `RETRY_INTERVAL_MS` replaced by `BACKOFF_MIN_MS`/`BACKOFF_MAX_MS`.
+- **Free-plan analysis** added as section 5.9: normal use is about 60 MB of the 10 GB monthly
+  download allowance. The old rejection flood alone would have used about 6.5 GB, and on
+  Spark, going over switches the database off for the month. Still unguarded: a calibrate
+  screen left open (section 9).
 
 ### 2026-12-20: Status LED; first hardware run with Firebase (firmware 2.1)
 

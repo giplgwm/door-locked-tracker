@@ -12,6 +12,22 @@ namespace {
 // wrap-safe "has `deadline` passed"
 bool reached(uint32_t now, uint32_t deadline) { return (int32_t)(now - deadline) >= 0; }
 
+// Exponential back-off: BACKOFF_MIN_MS after the first failure, doubling with each
+// consecutive one up to BACKOFF_MAX_MS. A success (or a Wi-Fi reconnect) resets it.
+// See DESIGN.md section 5.5.
+struct Backoff {
+  uint32_t delayMs = 0;  // 0 = no failure since the last success
+  uint32_t untilMs = 0;
+
+  uint32_t fail(uint32_t now) {
+    delayMs = delayMs == 0 ? BACKOFF_MIN_MS : (delayMs >= BACKOFF_MAX_MS / 2 ? BACKOFF_MAX_MS : delayMs * 2);
+    untilMs = now + delayMs;
+    return delayMs;
+  }
+  void reset() { delayMs = 0; }
+  bool waiting(uint32_t now) const { return delayMs != 0 && !reached(now, untilMs); }
+};
+
 // Two TLS connections: the SSE stream holds one open permanently, the other carries
 // sign-in and all writes/reads.
 WiFiClientSecure sslClient, streamSslClient;
@@ -24,6 +40,10 @@ String basePath;
 ConfigHandler configHandler = nullptr;
 bool started = false;
 
+// Sign-in, the config stream and our own requests each back off independently: they fail
+// for different reasons (password vs. rules vs. network) and recover at different times.
+Backoff authBackoff, streamBackoff, requestBackoff;
+
 // One request at a time on aClient, so results are easy to attribute and nothing piles up.
 enum class Op : uint8_t { None, State, Config, Heartbeat, Live };
 Op inFlight = Op::None;
@@ -31,17 +51,19 @@ String inFlightUid;
 uint32_t inFlightSinceMs = 0;
 uint32_t opCounter = 0;
 
+// stream
+bool streamRunning = false;
+bool streamFailed = false;  // set in onResult, handled in loop() outside the library's call
+
 // state
 bool statePending = false;
 LockState desiredState = LockState::Uncalibrated;
 LockState sentState = LockState::Uncalibrated;
-uint32_t stateRetryAtMs = 0;
 
 // config
 uint32_t configGen = 0;     // bumped by every stream event
 uint32_t configDoneGen = 0; // generation covered by the last successful fetch
 uint32_t configFetchGen = 0;
-uint32_t configRetryAtMs = 0;
 
 // heartbeat
 uint32_t nextHeartbeatMs = 0;
@@ -63,11 +85,10 @@ uint32_t lastReadyMs = 0;  // last time ready() was true, or Wi-Fi came up
 
 void onResult(AsyncResult &r);
 
-bool startOp(Op op, const char *name, uint32_t now) {
+void startOp(Op op, const char *name, uint32_t now) {
   inFlight = op;
   inFlightUid = String(name) + "#" + String(++opCounter);
   inFlightSinceMs = now;
-  return true;
 }
 
 void finishOp(bool ok) {
@@ -78,36 +99,73 @@ void finishOp(bool ok) {
         if (desiredState == sentState) statePending = false;
         nextHeartbeatMs = now + HEARTBEAT_INTERVAL_MS;  // the state write also set lastSeen
         Serial.printf("[cloud] state -> %s\n", lockStateName(sentState));
-      } else {
-        stateRetryAtMs = now + RETRY_INTERVAL_MS;
       }
       break;
     case Op::Config:
       if (ok) configDoneGen = configFetchGen;
-      else configRetryAtMs = now + RETRY_INTERVAL_MS;
       break;
     case Op::Heartbeat:
-      nextHeartbeatMs = now + (ok ? HEARTBEAT_INTERVAL_MS : RETRY_INTERVAL_MS);
+      if (ok) nextHeartbeatMs = now + HEARTBEAT_INTERVAL_MS;
       break;
     case Op::Live:
     case Op::None:
       break;
   }
+  // A failed state/config/heartbeat stays due and is retried once the back-off expires.
+  if (ok) {
+    requestBackoff.reset();
+  } else {
+    const uint32_t d = requestBackoff.fail(now);
+    Serial.printf("[cloud] %s failed, next request in %lu s\n", inFlightUid.c_str(), (unsigned long)(d / 1000));
+  }
   inFlight = Op::None;
   inFlightUid = "";
+}
+
+// The library hands over a response body as data *before* it reports the HTTP status, so a
+// rejected request first arrives as an "available" result, then as an error. Seen on
+// hardware: the payload is RTDB's error message as bare text ("Permission denied"). A real
+// RTDB reply is always JSON, so a payload that isn't, or that is RTDB's raw error object
+// ({"error" : "..."}), is not a success; the error result that follows does the failure
+// handling.
+bool isErrorPayload(const char *p) {
+  while (isspace((unsigned char)*p)) p++;
+  if (*p == '{') {
+    p++;
+    while (isspace((unsigned char)*p)) p++;
+    return strncmp(p, "\"error\"", 7) == 0;
+  }
+  if (*p == '[' || *p == '"' || *p == '-' || isdigit((unsigned char)*p)) return false;
+  return strncmp(p, "null", 4) != 0 && strncmp(p, "true", 4) != 0 && strncmp(p, "false", 5) != 0;
+}
+
+void onAuthFailed() {
+  lastResultError = true;
+  if (authBackoff.waiting(millis())) return;  // one failure can arrive as both an event and an error
+  const uint32_t d = authBackoff.fail(millis());
+  Serial.printf("[cloud] sign-in failed, retrying in %lu s (check DEVICE_EMAIL / DEVICE_PASSWORD)\n",
+                (unsigned long)(d / 1000));
 }
 
 void onResult(AsyncResult &r) {
   if (!r.isResult()) return;
   const String uid = r.uid();
 
+  if (uid == "auth" && r.isEvent() && r.appEvent().code() == auth_event_error) {
+    onAuthFailed();
+    return;
+  }
+
   if (r.isError()) {
     lastResultError = true;
     Serial.printf("[cloud] %s: error %d %s\n", uid.c_str(), r.error().code(), r.error().message().c_str());
-    if (inFlight != Op::None && uid == inFlightUid) finishOp(false);
-    return;  // stream and auth errors are retried by the library itself
+    if (uid == "auth") onAuthFailed();
+    else if (uid == "stream") streamFailed = true;
+    else if (inFlight != Op::None && uid == inFlightUid) finishOp(false);
+    return;
   }
   if (!r.available()) return;
+  if (isErrorPayload(r.c_str())) return;
 
   if (uid == "stream") {
     RealtimeDatabaseResult &s = r.to<RealtimeDatabaseResult>();
@@ -115,11 +173,13 @@ void onResult(AsyncResult &r) {
       const String ev = s.event();
       if (ev == "cancel" || ev == "auth_revoked") {
         lastResultError = true;
+        streamFailed = true;
         Serial.printf("[cloud] stream %s (check database rules / allowedUsers)\n", ev.c_str());
         return;
       }
       configGen++;  // re-fetch the whole node rather than merge partial events
     }
+    streamBackoff.reset();
     lastResultError = false;
     okResults++;
     return;
@@ -145,9 +205,25 @@ void start() {
 
   // keep-alive events are left out on purpose: they'd trigger a config fetch every 30 s.
   streamClient.setSSEFilters("get,put,patch,cancel,auth_revoked");
-  // Starting before sign-in finishes is fine: the library reconnects once authenticated.
-  db.get(streamClient, basePath + "/config", onResult, true, "stream");
   Serial.println("[cloud] started");
+}
+
+void startStream() {
+  streamRunning = true;
+  db.get(streamClient, basePath + "/config", onResult, true, "stream");
+}
+
+// The library re-sends a rejected stream request on its next loop, which on a 401 means
+// about 5 requests a second, forever. So on any stream failure we cancel the request
+// ourselves and re-subscribe after the back-off.
+void handleStreamFailure(uint32_t now) {
+  if (!streamFailed) return;
+  streamFailed = false;
+  if (!streamRunning) return;
+  streamClient.stopAsync("stream");
+  streamRunning = false;
+  const uint32_t d = streamBackoff.fail(now);
+  Serial.printf("[cloud] stream stopped, re-subscribing in %lu s\n", (unsigned long)(d / 1000));
 }
 
 void sendState(uint32_t now) {
@@ -188,7 +264,11 @@ void begin(const char *deviceId, ConfigHandler onConfig) {
   configHandler = onConfig;
 }
 
-bool ready() { return started && WiFi.status() == WL_CONNECTED && app.ready(); }
+// app.ready() also drives the sign-in state machine, so it isn't called during a sign-in
+// back-off: that would let the library retry on its own 5 s schedule.
+bool ready() {
+  return started && WiFi.status() == WL_CONNECTED && !authBackoff.waiting(millis()) && app.ready();
+}
 
 Link link(uint32_t now) {
   if (WiFi.status() != WL_CONNECTED) return Link::NoWifi;
@@ -201,8 +281,7 @@ uint32_t okCount() { return okResults; }
 
 void publishState(LockState s) {
   desiredState = s;
-  statePending = true;
-  stateRetryAtMs = millis();  // send as soon as possible
+  statePending = true;  // sent at the next opportunity (after any back-off)
 }
 
 void noteLiveNonce(uint32_t nonce, uint32_t now) {
@@ -233,30 +312,39 @@ void loop(uint32_t now) {
   if (wifiUp != wifiWasUp) {
     wifiWasUp = wifiUp;
     if (wifiUp) {
-      // Errors from requests cut off by the drop say nothing about Firebase itself.
+      // Failures cut off by the drop say nothing about Firebase itself: start fresh.
       lastResultError = false;
       lastReadyMs = now;
+      authBackoff.reset();
+      streamBackoff.reset();
+      requestBackoff.reset();
     }
   }
 
   if (!started) {
-    if (WiFi.status() != WL_CONNECTED) return;
+    if (!wifiUp) return;
     start();
   }
+  if (authBackoff.waiting(now)) return;  // app.loop() would retry sign-in
   app.loop();
+  handleStreamFailure(now);
   if (!ready()) return;
   lastReadyMs = now;
+  authBackoff.reset();
+
+  if (!streamRunning && !streamBackoff.waiting(now)) startStream();
 
   if (inFlight != Op::None) {
     if (now - inFlightSinceMs < OP_TIMEOUT_MS) return;
     Serial.printf("[cloud] %s timed out\n", inFlightUid.c_str());
     finishOp(false);
   }
+  if (requestBackoff.waiting(now)) return;
 
   // Priority: state > config > live > heartbeat.
-  if (statePending && reached(now, stateRetryAtMs)) {
+  if (statePending) {
     sendState(now);
-  } else if (configGen != configDoneGen && reached(now, configRetryAtMs)) {
+  } else if (configGen != configDoneGen) {
     fetchConfig(now);
   } else if (liveActive(now) && haveLive && now - lastLiveMs >= LIVE_INTERVAL_MS) {
     sendLive(now);
