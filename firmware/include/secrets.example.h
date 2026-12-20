@@ -1,15 +1,16 @@
 // Copy this file to include/secrets.h and fill in your values.
-// secrets.h is git-ignored so your Wi-Fi password never gets committed.
+// secrets.h is git-ignored so your passwords never get committed.
 #pragma once
 
 #define WIFI_SSID     "your-wifi-name"
 #define WIFI_PASSWORD "your-wifi-password"
 
-// Full URL of the C# server's ingest endpoint. Use the PC's LAN IP (give the PC
-// a DHCP reservation in your router so it doesn't change). The server must listen
-// on 0.0.0.0 / the LAN IP, not just localhost, and Windows Firewall must allow
-// inbound traffic on the port.
-#define SERVER_URL "http://192.168.1.50:5000/api/door/readings"
+// Firebase project settings (Firebase console > Project settings > General > Web API key).
+#define FIREBASE_API_KEY "AIza..."
+// Realtime Database URL, shown at the top of the Realtime Database page.
+#define FIREBASE_DB_URL  "https://your-project-default-rtdb.europe-west1.firebasedatabase.app"
 
-// Optional shared secret sent as the "X-Api-Key" header. Leave empty to omit.
-#define API_KEY ""
+// The device's own Firebase Auth account (Authentication > Users > Add user).
+// Its UID must be listed under /allowedUsers in the database, see firebase/README.md.
+#define DEVICE_EMAIL    "door-sensor@example.com"
+#define DEVICE_PASSWORD "a-long-random-password"

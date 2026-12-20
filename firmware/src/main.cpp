@@ -1,32 +1,26 @@
 // Door-lock sensor: ESP32-S3 + GY-271 magnetometer.
 //
-// A magnet on the lock's thumb-turn/latch changes the magnetic field at the sensor
-// as the lock turns. This firmware samples the field, smooths it, and POSTs JSON
-// readings to a C# server on the LAN. The server decides "locked"/"unlocked" by
-// comparing readings against calibrated reference vectors.
+// A magnet on the lock's thumb-turn/latch changes the magnetic field at the sensor as the
+// lock turns. This firmware samples and smooths the field, classifies it as locked/unlocked
+// against two calibrated reference vectors, and writes the state to Firebase Realtime
+// Database whenever it changes. The phone app reads the state from there, and sets the
+// calibration by writing /devices/<id>/config, which the device streams.
 
 #include <Arduino.h>
-#include <HTTPClient.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <Wire.h>
+#include <ctype.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
+#include "Classifier.h"
+#include "Cloud.h"
 #include "Magnetometer.h"
 #include "config.h"
 
 namespace {
-
-struct Vec3 {
-  float x, y, z;
-};
-
-float distance(const Vec3 &a, const Vec3 &b) {
-  float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-  return sqrtf(dx * dx + dy * dy + dz * dz);
-}
-
-// wrap-safe "has `deadline` passed"
-bool reached(uint32_t now, uint32_t deadline) { return (int32_t)(now - deadline) >= 0; }
 
 char deviceId[32];
 
@@ -40,17 +34,15 @@ uint32_t sampleCount = 0;  // samples since (re)init
 MagReading lastRaw{};
 Vec3 filtered{};
 
-// ---- reporting state
-uint32_t seq = 0;
-bool bootSent = false;
-bool anyAttempt = false;
-bool lastSendFailed = false;
-uint32_t lastAttemptMs = 0;
-uint32_t lastSendOkMs = 0;
-bool haveLastSent = false;
-Vec3 lastSent{};
-bool settlePending = false;
-uint32_t settleDueMs = 0;
+// ---- classification
+Classifier classifier;
+Preferences prefs;
+bool statePublished = false;
+LockState publishedState = LockState::Uncalibrated;
+
+struct Calibration {
+  Vec3 unlocked, locked;
+};
 
 // ---- wifi / diagnostics
 uint32_t lastWifiAttemptMs = 0;
@@ -73,12 +65,13 @@ void initSensor(uint32_t now) {
   }
 }
 
-void sampleSensor(uint32_t now) {
+// Returns true when a new filtered sample is available.
+bool sampleSensor(uint32_t now) {
   if (!magOk) {
     if (now - lastMagInitMs >= SENSOR_RETRY_MS) initSensor(now);
-    return;
+    return false;
   }
-  if (now - lastSampleMs < SAMPLE_INTERVAL_MS) return;
+  if (now - lastSampleMs < SAMPLE_INTERVAL_MS) return false;
   lastSampleMs = now;
 
   MagReading r;
@@ -86,10 +79,9 @@ void sampleSensor(uint32_t now) {
     if (++readFailures >= MAX_READ_FAILURES) {
       Serial.println("[mag] repeated read failures, re-initialising");
       magOk = false;
-      haveLastSent = false;  // report immediately once it comes back
       initSensor(now);
     }
-    return;
+    return false;
   }
   readFailures = 0;
   lastRaw = r;
@@ -102,6 +94,133 @@ void sampleSensor(uint32_t now) {
     filtered.z += FILTER_ALPHA * (r.z - filtered.z);
   }
   if (sampleCount < UINT32_MAX) sampleCount++;
+  return true;
+}
+
+// ------------------------------------------------------------------ calibration storage
+
+bool sameVec(const Vec3 &a, const Vec3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+
+void applyCalibration(const Calibration *cal, bool persist) {
+  if (!cal) {
+    if (classifier.calibrated()) Serial.println("[cal] calibration cleared");
+    classifier.clearReferences();
+    if (persist) prefs.remove("cal");
+    return;
+  }
+  if (!classifier.setReferences(cal->unlocked, cal->locked)) {
+    Serial.printf("[cal] rejected: locked and unlocked readings are less than %.0f uT apart\n",
+                  (double)MIN_CAL_SEPARATION_UT);
+    if (persist) prefs.remove("cal");
+    return;
+  }
+  Serial.printf("[cal] unlocked=(%.1f, %.1f, %.1f) locked=(%.1f, %.1f, %.1f)\n", cal->unlocked.x, cal->unlocked.y,
+                cal->unlocked.z, cal->locked.x, cal->locked.y, cal->locked.z);
+  if (persist) prefs.putBytes("cal", cal, sizeof(*cal));
+}
+
+void loadCalibration() {
+  Calibration cal;
+  if (prefs.getBytesLength("cal") == sizeof(cal) && prefs.getBytes("cal", &cal, sizeof(cal)) == sizeof(cal)) {
+    applyCalibration(&cal, false);
+  } else {
+    Serial.println("[cal] no stored calibration");
+  }
+}
+
+// ------------------------------------------------------------------ config JSON
+//
+// /config is small and written only by our app, so a minimal scanner is enough:
+//   {"calibration":{"locked":{"x":..,"y":..,"z":..},"unlocked":{...}},"liveNonce":123}
+
+// Finds `"key"` followed by ':' inside [s, e) and returns a pointer to the value.
+const char *findValue(const char *s, const char *e, const char *key) {
+  const size_t klen = strlen(key);
+  for (const char *p = s; p + klen + 2 <= e; p++) {
+    if (*p != '"' || strncmp(p + 1, key, klen) != 0 || p[klen + 1] != '"') continue;
+    const char *q = p + klen + 2;
+    while (q < e && isspace((unsigned char)*q)) q++;
+    if (q >= e || *q != ':') continue;
+    q++;
+    while (q < e && isspace((unsigned char)*q)) q++;
+    return q < e ? q : nullptr;
+  }
+  return nullptr;
+}
+
+// If the value of `key` is an object, sets [*ob, *oe) to its span.
+bool findObject(const char *s, const char *e, const char *key, const char **ob, const char **oe) {
+  const char *v = findValue(s, e, key);
+  if (!v || *v != '{') return false;
+  int depth = 0;
+  for (const char *p = v; p < e; p++) {
+    if (*p == '{') depth++;
+    else if (*p == '}' && --depth == 0) {
+      *ob = v;
+      *oe = p + 1;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool findNumber(const char *s, const char *e, const char *key, double *out) {
+  const char *v = findValue(s, e, key);
+  if (!v) return false;
+  char *end = nullptr;
+  const double d = strtod(v, &end);
+  if (end == v || end > e || !isfinite(d)) return false;
+  *out = d;
+  return true;
+}
+
+bool findVec(const char *s, const char *e, const char *key, Vec3 *out) {
+  const char *ob, *oe;
+  double x, y, z;
+  if (!findObject(s, e, key, &ob, &oe)) return false;
+  if (!findNumber(ob, oe, "x", &x) || !findNumber(ob, oe, "y", &y) || !findNumber(ob, oe, "z", &z)) return false;
+  *out = {(float)x, (float)y, (float)z};
+  return true;
+}
+
+void onConfig(const char *json) {
+  const char *s = json, *e = json + strlen(json);
+
+  double nonce = 0;
+  findNumber(s, e, "liveNonce", &nonce);
+  cloud::noteLiveNonce((uint32_t)nonce, millis());
+
+  // The database is the source of truth: no complete calibration there means uncalibrated.
+  const char *cb, *ce;
+  Calibration cal;
+  const bool have = findObject(s, e, "calibration", &cb, &ce) && findVec(cb, ce, "unlocked", &cal.unlocked) &&
+                    findVec(cb, ce, "locked", &cal.locked);
+
+  Calibration stored;
+  const bool haveStored = classifier.calibrated() && prefs.getBytes("cal", &stored, sizeof(stored)) == sizeof(stored);
+  if (have && haveStored && sameVec(cal.unlocked, stored.unlocked) && sameVec(cal.locked, stored.locked)) return;
+  if (!have && !classifier.calibrated()) return;
+  applyCalibration(have ? &cal : nullptr, true);
+}
+
+// ------------------------------------------------------------------ state
+
+void updateState(uint32_t now, bool newSample) {
+  if (!magOk) {
+    classifier.setSensorError();
+  } else if (newSample && sensorReady()) {
+    classifier.update(filtered, now);
+    cloud::offerLive(filtered);
+  } else if (!sensorReady()) {
+    return;  // still warming up: keep the previous state
+  }
+
+  if (!statePublished || classifier.state() != publishedState) {
+    statePublished = true;
+    publishedState = classifier.state();
+    Serial.printf("[state] %s\n", lockStateName(publishedState));
+    cloud::publishState(publishedState);
+  }
 }
 
 // ------------------------------------------------------------------ wifi
@@ -126,113 +245,6 @@ void ensureWifi(uint32_t now) {
   }
 }
 
-// ------------------------------------------------------------------ http
-
-// JSON body. Property names are camelCase to match ASP.NET Core's default
-// System.Text.Json web settings.
-int buildPayload(char *buf, size_t cap, const char *reason) {
-  const unsigned long s = seq;
-  const unsigned long up = millis();
-  const int rssi = WiFi.RSSI();
-
-  if (!sensorReady()) {
-    return snprintf(buf, cap,
-                    "{\"deviceId\":\"%s\",\"firmware\":\"%s\",\"seq\":%lu,\"uptimeMs\":%lu,"
-                    "\"reason\":\"%s\",\"rssi\":%d,\"sensorOk\":false,\"sensor\":\"%s\","
-                    "\"x\":null,\"y\":null,\"z\":null,\"magnitude\":null,"
-                    "\"rawX\":null,\"rawY\":null,\"rawZ\":null,\"overflow\":false}",
-                    deviceId, FIRMWARE_VERSION, s, up, reason, rssi, mag.chipName());
-  }
-
-  const float m = sqrtf(filtered.x * filtered.x + filtered.y * filtered.y + filtered.z * filtered.z);
-  return snprintf(buf, cap,
-                  "{\"deviceId\":\"%s\",\"firmware\":\"%s\",\"seq\":%lu,\"uptimeMs\":%lu,"
-                  "\"reason\":\"%s\",\"rssi\":%d,\"sensorOk\":true,\"sensor\":\"%s\","
-                  "\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"magnitude\":%.2f,"
-                  "\"rawX\":%d,\"rawY\":%d,\"rawZ\":%d,\"overflow\":%s}",
-                  deviceId, FIRMWARE_VERSION, s, up, reason, rssi, mag.chipName(),
-                  filtered.x, filtered.y, filtered.z, m,
-                  lastRaw.rawX, lastRaw.rawY, lastRaw.rawZ, lastRaw.overflow ? "true" : "false");
-}
-
-bool postJson(const char *body, int len) {
-  WiFiClient client;
-  HTTPClient http;
-  http.setConnectTimeout(HTTP_TIMEOUT_MS);
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  if (!http.begin(client, SERVER_URL)) {
-    Serial.println("[http] bad SERVER_URL");
-    return false;
-  }
-  http.addHeader("Content-Type", "application/json");
-  if (sizeof(API_KEY) > 1) http.addHeader("X-Api-Key", API_KEY);
-
-  int code = http.POST((uint8_t *)body, len);
-  http.end();
-
-  if (code >= 200 && code < 300) return true;
-  if (code < 0) {
-    Serial.printf("[http] POST failed: %s\n", HTTPClient::errorToString(code).c_str());
-  } else {
-    Serial.printf("[http] server returned %d\n", code);
-  }
-  return false;
-}
-
-// Decides whether a reading is due and, if so, sends it.
-void maybeReport(uint32_t now) {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  const uint32_t gap = lastSendFailed ? RETRY_INTERVAL_MS : MIN_SEND_INTERVAL_MS;
-  if (anyAttempt && now - lastAttemptMs < gap) return;
-
-  const bool ready = sensorReady();
-  const char *reason = nullptr;
-
-  if (!bootSent) {
-    // Wait for the filter to warm up if the sensor is present; otherwise report it missing.
-    if (ready || !magOk) reason = "boot";
-  } else if (ready && (!haveLastSent || distance(filtered, lastSent) >= CHANGE_THRESHOLD_UT)) {
-    reason = "change";
-  } else if (ready && settlePending && reached(now, settleDueMs)) {
-    reason = "settled";
-  } else if (now - lastSendOkMs >= HEARTBEAT_INTERVAL_MS) {
-    reason = "heartbeat";
-  }
-  if (!reason) return;
-
-  char body[512];
-  const int len = buildPayload(body, sizeof(body), reason);
-  if (len <= 0 || len >= (int)sizeof(body)) {
-    Serial.println("[http] payload too large");
-    return;
-  }
-
-  anyAttempt = true;
-  lastAttemptMs = now;
-  seq++;
-
-  if (!postJson(body, len)) {
-    lastSendFailed = true;
-    return;
-  }
-
-  lastSendFailed = false;
-  lastSendOkMs = now;
-  bootSent = true;
-  if (ready) {
-    lastSent = filtered;
-    haveLastSent = true;
-  }
-  if (strcmp(reason, "change") == 0) {
-    settlePending = true;
-    settleDueMs = now + SETTLE_MS;
-  } else {
-    settlePending = false;
-  }
-  Serial.printf("[http] sent #%lu (%s)\n", (unsigned long)(seq - 1), reason);
-}
-
 // ------------------------------------------------------------------ diagnostics
 
 void printStatus(uint32_t now) {
@@ -241,7 +253,11 @@ void printStatus(uint32_t now) {
   if (!sensorReady()) return;
 
   const float m = sqrtf(filtered.x * filtered.x + filtered.y * filtered.y + filtered.z * filtered.z);
-  Serial.printf("[mag] x=%8.2f y=%8.2f z=%8.2f |B|=%8.2f uT%s\n", filtered.x, filtered.y, filtered.z, m,
+  Serial.printf("[mag] x=%8.2f y=%8.2f z=%8.2f |B|=%8.2f uT", filtered.x, filtered.y, filtered.z, m);
+  if (classifier.calibrated()) {
+    Serial.printf("  t=%5.2f off=%6.1f", classifier.lastT(), classifier.lastOffAxis());
+  }
+  Serial.printf("  %s%s\n", lockStateName(classifier.state()),
                 lastRaw.overflow ? "  OVERFLOW (magnet too close)" : "");
 }
 
@@ -261,7 +277,9 @@ void setup() {
              (uint8_t)(mac >> 40));
   }
   Serial.printf("\n[boot] %s firmware %s\n", deviceId, FIRMWARE_VERSION);
-  Serial.printf("[boot] server: %s\n", SERVER_URL);
+
+  prefs.begin("door", false);
+  loadCalibration();
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQ_HZ);
   initSensor(millis());
@@ -273,13 +291,16 @@ void setup() {
   lastWifiAttemptMs = millis();
   Serial.printf("[wifi] connecting to \"%s\"...\n", WIFI_SSID);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  cloud::begin(deviceId, onConfig);
 }
 
 void loop() {
   const uint32_t now = millis();
-  sampleSensor(now);
+  const bool newSample = sampleSensor(now);
+  updateState(now, newSample);
   ensureWifi(now);
-  maybeReport(now);
+  cloud::loop(now);
   printStatus(now);
   delay(5);
 }

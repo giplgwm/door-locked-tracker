@@ -1,0 +1,14 @@
+{
+  "rules": {
+    "allowedUsers": {
+      ".read": false,
+      ".write": false
+    },
+    "devices": {
+      ".read": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true",
+      "$deviceId": {
+        ".write": "auth != null && root.child('allowedUsers').child(auth.uid).val() === true"
+      }
+    }
+  }
+}

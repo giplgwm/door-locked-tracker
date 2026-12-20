@@ -1,8 +1,10 @@
 # Door-lock sensor firmware (ESP32-S3 + GY-271)
 
 A magnet on the lock's thumb-turn changes the magnetic field at a GY-271 magnetometer
-as the lock turns. The ESP32-S3 samples the field at 20 Hz, smooths it, and POSTs JSON
-readings over HTTP to a C# server on the home LAN.
+as the lock turns. The ESP32-S3 samples the field at 20 Hz and smooths it. It classifies
+each reading as locked or unlocked against two calibrated reference readings, and writes
+the state to a Firebase Realtime Database whenever it changes. The [phone app](../app/README.md)
+reads the state from there and sets the calibration.
 
 ## Wiring
 
@@ -21,89 +23,62 @@ saturate them.
 
 ## Setup
 
-1. Install [PlatformIO](https://platformio.org/) (VS Code extension or `pip install platformio`).
-2. Copy `include/secrets.example.h` to `include/secrets.h` and set your Wi-Fi details and
-   `SERVER_URL` (use the PC's LAN IP, for example `http://192.168.1.50:5000/api/door/readings`).
-3. Build and flash: `pio run -t upload`. Then watch the output: `pio device monitor`.
+1. Set up Firebase: [firebase/README.md](../firebase/README.md).
+2. Install [PlatformIO](https://platformio.org/) (VS Code extension or `pip install platformio`).
+3. Copy `include/secrets.example.h` to `include/secrets.h`. Fill in your Wi-Fi details, the
+   Firebase Web API key and database URL, and the device's Firebase account.
+4. Build and flash: `pio run -t upload`. Then watch the output: `pio device monitor`.
+   You should see `[cloud] started`, then `[cloud] state -> uncalibrated`.
+5. Calibrate from the app.
 
 If the serial monitor stays blank, see the `ARDUINO_USB_CDC_ON_BOOT` note in
 [platformio.ini](platformio.ini).
 
-### Server-side requirements
+## What the device writes
 
-- Kestrel must listen on the LAN, not only on localhost. For example
-  `app.Run("http://0.0.0.0:5000")` or `"urls": "http://0.0.0.0:5000"` in `appsettings.json`.
-- Windows Firewall must allow inbound TCP on that port (Private network profile).
-- Give the PC a DHCP reservation so that its IP doesn't change.
+Everything lives under `/devices/<deviceId>/`. The device ID is `door-` plus the last 3 MAC
+bytes, unless `DEVICE_ID` is set in `config.h`.
 
-## When readings are sent
+| Path | When | Contents |
+|------|------|----------|
+| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.0.0"}` |
+| `lastSeen` | with every state write, and every 5 min | server timestamp (ms) |
+| `live` | ~4 Hz, only during a calibration session | `{"x": 112.43, "y": -35.10, "z": 48.77}` µT, smoothed |
 
-| `reason`    | Trigger |
-|-------------|---------|
-| `boot`      | First report after power-up. A reset `seq` also shows the device restarted. |
-| `change`    | The smoothed field moved at least `CHANGE_THRESHOLD_UT` (15 µT) from the last value sent. At most one every 250 ms while the latch turns. |
-| `settled`   | 1 s after the last `change`, so the server gets the resting value. |
-| `heartbeat` | Nothing was sent for 10 s. If heartbeats stop, the device is offline. |
+`lock` is one of `locked`, `unlocked`, `unknown`, `uncalibrated` or `sensor_error`.
 
-A failed POST is retried every 2 s. Only the latest reading matters, so nothing is queued.
-
-## Payload
-
-`POST {SERVER_URL}` with `Content-Type: application/json` (and `X-Api-Key` if `API_KEY` is set):
+The device reads `/devices/<deviceId>/config`, which the app writes:
 
 ```json
 {
-  "deviceId": "door-a1b2c3",
-  "firmware": "1.0.0",
-  "seq": 42,
-  "uptimeMs": 123456,
-  "reason": "change",
-  "rssi": -58,
-  "sensorOk": true,
-  "sensor": "QMC5883L",
-  "x": 112.43, "y": -35.10, "z": 48.77,
-  "magnitude": 127.48,
-  "rawX": 3373, "rawY": -1053, "rawZ": 1463,
-  "overflow": false
+  "calibration": {
+    "unlocked": {"x": 40.1, "y": -12.0, "z": 30.5},
+    "locked":   {"x": 180.7, "y": 60.2, "z": -20.9},
+    "savedAt": 1766200000000
+  },
+  "liveNonce": 1766200000
 }
 ```
 
-- `x`, `y`, `z` and `magnitude` are in **microtesla** and smoothed. `raw*` are the last
-  unsmoothed ADC counts.
-- If the sensor is missing or failing, `sensorOk` is `false` and the field values are `null`.
-- If `overflow` is `true`, the magnet is too close for the sensor's range. Move it further away.
-- The device has no clock, so the server should timestamp readings when they arrive.
+- The calibration is stored in flash (NVS), so the device classifies correctly after a reboot
+  even before it's back online. The database is the source of truth: removing the calibration
+  there makes the device report `uncalibrated`.
+- Changing `liveNonce` opens a calibration session: `live` readings for 45 s. The app bumps it
+  every 20 s while the calibrate screen is open.
 
-A matching C# type (camelCase, ASP.NET Core's default JSON naming):
+## How it decides locked/unlocked
 
-```csharp
-public record DoorReading(
-    string DeviceId, string Firmware, uint Seq, uint UptimeMs, string Reason, int Rssi,
-    bool SensorOk, string Sensor,
-    float? X, float? Y, float? Z, float? Magnitude,
-    int? RawX, int? RawY, int? RawZ, bool Overflow);
+The reading is placed on the line from the unlocked reference (`t = 0`) to the locked
+reference (`t = 1`), using the full 3-D vector:
 
-// app.MapPost("/api/door/readings", (DoorReading r) => { ...; return Results.Ok(); });
-```
+- `t > 0.65` → locked, `t < 0.35` → unlocked. In between, it keeps the previous state
+  (hysteresis).
+- If the reading is far off that line, or well beyond either end, it reports `unknown`. That
+  happens when the magnet fell off or the lock is half-turned.
+- A new state must hold for 500 ms before it's reported (debounce).
 
-Return any 2xx status for success. Any other status counts as a failure and is retried.
+The serial monitor prints `t` and the off-line distance every 500 ms. Use them when mounting
+the sensor. If `OVERFLOW` appears, the magnet is too close for the sensor's range.
 
-## Calibrating locked/unlocked
-
-The device sends only the field vector. The server decides whether the door is locked:
-
-1. Mount the sensor and magnet. Watch the serial monitor (it prints the field every 500 ms)
-   while you turn the lock to check that the reading changes a lot and `OVERFLOW` doesn't appear.
-2. On the server, record the `(x, y, z)` reading in each position as `lockedRef` and `unlockedRef`.
-3. Classify each reading by the nearest reference vector. Report "unknown" or "ajar" if the
-   reading is far from both, for example when the lock is part-turned or the magnet fell off.
-
-Use the whole vector, not just `magnitude`. Turning a magnet can change its direction more
-than its strength.
-
-## Test without the server
-
-```sh
-curl -X POST http://localhost:5000/api/door/readings -H "Content-Type: application/json" \
-  -d '{"deviceId":"test","firmware":"1.0.0","seq":1,"uptimeMs":1,"reason":"boot","rssi":-50,"sensorOk":true,"sensor":"QMC5883L","x":1,"y":2,"z":3,"magnitude":3.74,"rawX":30,"rawY":60,"rawZ":90,"overflow":false}'
-```
+Thresholds are in [include/config.h](include/config.h). The reasoning is in
+[DESIGN.md](../DESIGN.md#5-firmware-behaviour).

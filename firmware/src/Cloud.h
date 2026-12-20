@@ -1,0 +1,37 @@
+#pragma once
+
+#include <Arduino.h>
+
+#include "Classifier.h"
+
+// Talks to Firebase Realtime Database over HTTPS (FirebaseClient library).
+//
+// Layout under /devices/<deviceId>/  (see DESIGN.md section 6):
+//   state     {lock, since, firmware}  written by the device on every state change
+//   lastSeen  server timestamp         written with every state write and every heartbeat
+//   live      {x, y, z}                written ~4 Hz, only while a calibration session is open
+//   config    {calibration, liveNonce} written by the app, streamed by the device
+//
+// Writes are "latest value wins": publishState() records the desired value and loop()
+// retries until it's written. Nothing is queued or replayed.
+namespace cloud {
+
+// Called with the full JSON of /config ("null" if absent) whenever it may have changed,
+// including once after every (re)connect.
+using ConfigHandler = void (*)(const char *json);
+
+void begin(const char *deviceId, ConfigHandler onConfig);
+void loop(uint32_t now);
+
+bool ready();  // signed in and Wi-Fi up
+
+void publishState(LockState s);
+
+// The app bumps config/liveNonce to open or extend a calibration session. The first nonce
+// seen after boot is only remembered, so a reboot doesn't reopen an old session.
+void noteLiveNonce(uint32_t nonce, uint32_t now);
+bool liveActive(uint32_t now);
+// Remembers the latest smoothed reading; it's sent if a session is open and one is due.
+void offerLive(const Vec3 &v);
+
+}  // namespace cloud

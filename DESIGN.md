@@ -17,8 +17,9 @@ Know remotely whether the front door is locked, without modifying the lock.
 The approach is to stick a small magnet on the part of the lock that turns (the thumb-turn or
 latch) and put a magnetometer close to it. Turning the lock rotates or moves the magnet, which
 changes the magnetic field the sensor sees by much more than any other influence. A
-microcontroller reads the sensor and sends the readings to a server on the home PC, which works
-out "locked" or "unlocked".
+microcontroller reads the sensor, works out "locked" or "unlocked", and publishes it to a
+cloud database. A phone app (iOS + Android) shows the state from anywhere and runs the
+calibration.
 
 ## 2. System overview
 
@@ -26,27 +27,66 @@ out "locked" or "unlocked".
 [magnet on thumb-turn]
         │  magnetic field
         ▼
-[GY-271 board: QMC5883P]──I2C──►[ESP32-S3]──Wi-Fi / HTTP POST JSON──►[C# server on home PC]
-                                                                     (classifies locked/unlocked)
+[GY-271 board: QMC5883P]──I2C──►[ESP32-S3]──Wi-Fi / HTTPS──►[Firebase Realtime Database]◄──►[Flutter app]
+                                 classifies,                  state, lastSeen, live,         status +
+                                 stores calibration in NVS    config (calibration)           calibration
 ```
 
 | Part | Responsibility |
 |------|----------------|
 | Magnet + GY-271 | Physical sensing |
-| ESP32-S3 firmware (`firmware/`) | Sample, smooth, decide when to report, send over HTTP |
-| C# server (not in repo yet) | Store readings, calibrate, classify locked/unlocked, alert |
+| ESP32-S3 firmware (`firmware/`) | Sample, smooth, classify locked/unlocked, write state changes, stream config |
+| Firebase Realtime Database (`firebase/`) | Relay between device and phone, auth, access rules |
+| Flutter app (`app/`) | Show the state, run the calibration flow |
 
-### Why the server classifies, not the device
+### Why the device classifies
 
-The device sends the measured field vector, not a locked/unlocked verdict.
+The device sends a debounced `locked`/`unlocked`/`unknown` verdict, not raw vectors. This
+reverses the original design, where a C# server on the PC classified (see the 2026-12-20
+decision-log entry).
 
-- **Calibration lives where it's easy to change.** The locked/unlocked reference
-  vectors depend on how the magnet and sensor were mounted. Retuning on the PC takes
-  seconds. Retuning on the device means reflashing it.
-- **Better diagnostics.** With raw vectors the server can spot a part-turned lock, a fallen-off
-  magnet (the field returns to Earth's background), or sensor drift. A device that only sends
-  "locked/unlocked" hides all of that.
-- **Simpler firmware.** The device has no state machine to get wrong.
+- **Only transitions need sending.** The app needs a state, not a stream. A device that
+  classifies sends one write per lock turn, plus a heartbeat every 5 minutes.
+- **No server to run.** Classification needs only the two reference vectors, which fit in
+  NVS. Without the PC in the loop, the system works when the PC is off.
+- **Calibration is still easy to change, without reflashing.** The app writes the reference
+  vectors to the database, and the device picks them up through its config stream. That was
+  the main reason for classifying on the server.
+- **Diagnostics are reduced but not lost.** `unknown` covers a part-turned lock and a
+  fallen-off magnet (section 5.2). During calibration the app sees the live vector.
+  Long-term drift tracking is lost: the device keeps no history.
+
+### Why Firebase Realtime Database as the relay
+
+The app must work away from home, and a phone can't receive incoming HTTP, so something has to
+sit between the two. Options considered: a C# server reached over a VPN (needs the PC on and
+the VPN on the phone), a self-hosted server exposed to the internet (hosting, TLS, security),
+and a managed backend. Firebase RTDB:
+
+- **Live in both directions with nothing to host.** The app gets a live `onValue` listener.
+  The device gets an SSE stream for its config. The free Spark plan covers this use by
+  orders of magnitude.
+- **Auth and access rules built in** (email/password for the device, plus Google for
+  people; `firebase/database.rules.json`).
+- **First-party Flutter plugins** (FlutterFire), and a maintained Arduino client
+  (FirebaseClient).
+- **No push notifications** were wanted, so no Cloud Functions, FCM or APNs, and no paid
+  Blaze plan. Adding push later would need all three.
+
+### Why Flutter for the app
+
+The goal was native iOS and Android from one simple codebase. Flutter compiles to native apps
+on both, from one Dart codebase, and the Firebase plugins are first-party.
+
+- **The platform folders (`android/`, `ios/`) are committed.** The first plan was to commit
+  only `lib/` and `pubspec.yaml`, and regenerate the rest with `flutter create`. But the
+  folders now carry real setup: the Google Services Gradle plugin that `flutterfire` adds,
+  and the iOS URL scheme for Google sign-in. Regenerating would silently drop them.
+- **The Firebase config files are git-ignored** (`firebase_options.dart`,
+  `google-services.json`, `GoogleService-Info.plist`). `flutterfire configure` regenerates
+  them per machine (see `app/README.md`).
+- **App ID:** `com.giplgwm.door_lock` (Android), `com.giplgwm.doorLock` (iOS). The Firebase
+  app registrations and the SHA fingerprints are tied to these, so don't change them casually.
 
 ## 3. Hardware
 
@@ -128,49 +168,100 @@ Code: `firmware/src/main.cpp`. Tunables: `firmware/include/config.h`.
   If it's missing entirely, detection is retried every 5 s. A loose connector then recovers
   on its own, without a reboot.
 
-### 5.2 When to send
+### 5.2 Classification
 
-Readings are sent on **events plus a heartbeat**. Constant streaming isn't needed: the lock is
-idle more than 99% of the time, and changes should still arrive fast.
+Code: `firmware/src/Classifier.cpp`. The user's request was a "locked threshold". It's
+implemented as a threshold on a 1-D position derived from the full 3-D vector, because
+turning a magnet can change its direction more than its strength.
 
-| `reason` | Trigger | Why |
-|----------|---------|-----|
-| `boot` | First report after start-up | Tells the server the device restarted. `seq` also resets to 0. |
-| `change` | Smoothed field is ≥ 15 µT (`CHANGE_THRESHOLD_UT`) from the last value sent | Reports a lock turn within about 250 ms. 15 µT is well above sensor noise (under 1 µT) and well below a magnet's effect (usually 100+ µT). |
-| `settled` | 1 s (`SETTLE_MS`) after the last `change` | While the latch turns, several `change` posts go out mid-movement. The final resting value may differ from the last one by less than the threshold, so this sends it explicitly. |
-| `heartbeat` | Nothing sent for 10 s | Lets the server tell "door untouched" apart from "device dead". |
+- **Projection onto the unlocked→locked line.** With references U and L,
+  `t = (v−U)·(L−U) / |L−U|²`, so `t = 0` at unlocked and `t = 1` at locked. This is the
+  natural continuous version of "nearest reference vector", and it gives one number to put
+  thresholds on.
+- **Hysteresis: locked above 0.65, unlocked below 0.35** (`LOCK_T_HIGH`/`LOCK_T_LOW`). In
+  between, the current state is kept. From `unknown` or a fresh calibration, the middle band
+  stays `unknown`. A reading hovering near 0.5 can't flap.
+- **Debounce of 500 ms** (`DEBOUNCE_MS`). A new state must hold that long before it's
+  reported. A latch turn takes a few hundred ms, so a change still arrives within about
+  1 s. Leaving `sensor_error` or `uncalibrated` isn't debounced, because there's no valid
+  state to protect.
+- **`unknown` when the reading matches neither position:** off-line distance over
+  `0.5·|L−U|` (`OFF_AXIS_MAX_FRACTION`), or `t` outside [−0.5, 1.5]. This catches a
+  fallen-off magnet (the field drops back to Earth's background, usually off the line) and
+  some part-turned positions.
+- **`sensor_error`** is reported immediately when the magnetometer is lost (section 5.1).
+  During filter warm-up the previous state is kept.
+- **References closer than 5 µT are rejected** (`MIN_CAL_SEPARATION_UT`), mainly to avoid
+  dividing by almost zero. The app warns below 30 µT.
 
-- **Rate limit of 250 ms** (`MIN_SEND_INTERVAL_MS`) between posts, so a turning lock
-  doesn't flood the server.
-- **Retry every 2 s after a failure, with no queue.** Only the *current* state matters.
-  Replaying old readings after an outage adds complexity and could confuse the server. A pending
-  change keeps qualifying as `change` until a send succeeds, so it isn't lost, only delayed.
-- **The device has no clock**, so it sends `uptimeMs` and a `seq` number instead of a
-  timestamp. The server records when each reading arrives. Gaps in `seq` show lost packets,
-  and a `seq` that resets shows a reboot. We considered NTP but rejected it as extra moving
-  parts for no real gain on a LAN.
+### 5.3 When to send
 
-### 5.3 Transport: HTTP POST + JSON
+The device writes **only on a state change, plus a heartbeat**.
 
-- **HTTP rather than MQTT or WebSockets.** The receiver is a C# server, and ASP.NET Core
-  minimal APIs accept a JSON POST in one line. MQTT would need a broker running on the PC.
-  WebSockets would need connection management on both ends. At one message per 10 s plus
-  bursts, a new HTTP request each time is fine.
-- **Flat JSON with camelCase names.** These match ASP.NET Core's default `System.Text.Json`
-  web naming, so a plain C# `record` binds with no attributes. The flat shape keeps that
-  record simple.
-- **`snprintf` rather than ArduinoJson.** The payload is fixed and small. Avoiding the library
-  keeps the project dependency-free.
-- **`null` field values when the sensor is down.** The server sees `sensorOk: false` with
-  nullable fields, so it never mistakes zeros for a reading.
-- **Plain HTTP, optional `X-Api-Key` header, no TLS.** Traffic stays inside the home LAN.
-  TLS on the ESP32 would mean certificate management for a self-hosted server. The API key
-  stops casual or accidental posts from other devices on the network. This is a deliberate
-  trade-off. Revisit it if the server ever becomes reachable from outside the LAN.
-- **A 2 s HTTP timeout, and the POST blocks the loop.** Sampling pauses during a send. That's
-  acceptable: on a healthy LAN a POST takes milliseconds, and the filter quickly catches up.
+| Write | Trigger | Why |
+|-------|---------|-----|
+| `state` + `lastSeen` | Boot (after warm-up) and every debounced state change | The app needs the state, nothing else. One write per lock turn. |
+| `lastSeen` | 5 min with no other write (`HEARTBEAT_INTERVAL_MS`) | Lets the app tell "door untouched" apart from "device dead". The app shows offline after 15 min (3 missed heartbeats). It was 10 s on the LAN design; a cloud write every 10 s would be wasteful, and nobody needs second-level liveness for a door. |
+| `live` | ~4 Hz, only during a calibration session | The app averages these to capture reference vectors. |
 
-### 5.4 Wi-Fi
+- **Latest value wins: retry every 2 s, with no queue.** Only the *current* state matters.
+  If the state changes again while a write is failing, the newer state is sent instead.
+- **One request at a time** on the normal connection, in priority order: state, config
+  fetch, live, heartbeat. Results are easy to attribute, and a slow network can't pile up
+  requests.
+- **`since` and `lastSeen` are server timestamps** (`{".sv":"timestamp"}`), so the device
+  still needs no clock. NTP isn't needed for TLS either: this SDK build doesn't check
+  certificate dates (`CONFIG_MBEDTLS_HAVE_TIME_DATE` is off).
+
+### 5.4 Calibration flow
+
+The app does the capture. The device only stores and applies the result.
+
+1. The app's calibrate screen writes a new `config/liveNonce` every 20 s. When the device
+   sees the nonce change, it sends `live` readings for 45 s (`LIVE_SESSION_MS`). The session
+   ends by itself if the app goes away. The first nonce seen after boot is only remembered,
+   so a reboot doesn't reopen an old session.
+2. The user turns the lock to each position and taps Capture. The app averages 2 s of live
+   readings (about 8 samples of the already-smoothed value).
+3. The app writes `config/calibration` = `{unlocked, locked}`. The device's stream fires, the
+   device fetches `config`, stores the vectors in NVS (`Preferences`, namespace `door`) and
+   re-classifies.
+
+- **Declarative config rather than commands.** An earlier draft had the app send
+  `captureLocked`/`captureUnlocked` commands for the device to execute. A command that sits
+  in the database while the device is offline would run later, at the wrong moment, and
+  rejecting stale commands needs a clock. Desired state ("these are the references") is
+  safe to apply whenever it arrives, including on every reconnect.
+- **The database is the source of truth.** If `config/calibration` is absent, the device
+  clears NVS and reports `uncalibrated` (that's how the app's "clear calibration" works).
+  NVS only covers the time between boot and the first successful config fetch.
+- **The device re-fetches the whole `config` node on every stream event** instead of merging
+  partial `put`/`patch` events. Changes are rare, and a fresh fetch can't go out of sync.
+
+### 5.5 Transport: Firebase RTDB over HTTPS
+
+- **FirebaseClient library** (`mobizt/FirebaseClient`, resolved 2.2.15), not hand-rolled REST.
+  Sign-in, token refresh (ID tokens last 1 h; refreshed every 50 min,
+  `FIREBASE_TOKEN_TTL_S`), SSE stream parsing and reconnects are all handled. Hand-rolling
+  them was the fallback if the library didn't work on Arduino-ESP32 core 4.0. It does: it
+  takes any Arduino `Client`, and we pass the core's `WiFiClientSecure`. This is the
+  project's first external dependency.
+- **Two TLS connections.** One holds the `config` SSE stream open, the other carries sign-in,
+  reads and writes. The library requires a dedicated client per stream.
+- **Certificates are verified** against the CA bundle built into the core
+  (`useBuiltinCACertBundle()`). Library examples use `setInsecure()`, which would let anyone
+  on the path read the device's Firebase password.
+- **`snprintf` JSON, wrapped in the library's `object_t`.** The payloads are fixed and tiny.
+  For reading `config`, a 50-line scanner in `main.cpp` is enough: only our app writes it,
+  and its shape is fixed.
+- **Requests are asynchronous**, but the TLS handshake on (re)connect blocks the loop for up to
+  about 1 s. Sampling pauses during that time. The debounce timer runs on `millis()`, so it isn't
+  thrown off by the pause.
+- **Superseded:** the earlier plain HTTP POST + JSON to a LAN C# server, with an optional
+  `X-Api-Key` and no TLS (see the decision log). TLS is now unavoidable, because traffic
+  crosses the internet.
+
+### 5.6 Wi-Fi
 
 - Station mode, with the hostname set to the device ID (`door-xxxxxx`, from the last 3 MAC
   bytes) so it's easy to find in the router's client list.
@@ -179,31 +270,64 @@ idle more than 99% of the time, and changes should still arrive fast.
   ever runs on battery.
 - Auto-reconnect is on, with a manual `WiFi.begin()` retry every 10 s as a backstop.
 
-### 5.5 Configuration and secrets
+### 5.7 Configuration and secrets
 
 - `include/config.h` is committed: pins, timings, thresholds.
-- `include/secrets.h` is **git-ignored** and holds the Wi-Fi SSID and password, the server
-  URL and the API key. `include/secrets.example.h` is the committed template. The build
-  stops with a clear `#error` if `secrets.h` is missing.
+- `include/secrets.h` is **git-ignored** and holds the Wi-Fi SSID and password, the Firebase
+  Web API key and database URL, and the device's Firebase account. `include/secrets.example.h`
+  is the committed template. The build stops with a clear `#error` if `secrets.h` is missing,
+  or still has the pre-2.0 contents without the Firebase settings.
+- The Firebase **Web API key isn't a secret** (it identifies the project, and it ships in
+  every app build). The device password is. Access is controlled by the auth accounts and
+  the database rules, not the key.
+- The app's generated Firebase config (`firebase_options.dart`, `google-services.json`,
+  `GoogleService-Info.plist`) is git-ignored. It isn't secret, but it's specific to one
+  Firebase project, and anyone cloning the repo creates their own.
 
-## 6. Server contract (summary)
+## 6. Database contract
 
-The full payload, an example and a C# `record` are in
-[firmware/README.md](firmware/README.md#payload). The essentials:
+Everything for one sensor lives under `/devices/<deviceId>/`. Examples are in
+[firmware/README.md](firmware/README.md#what-the-device-writes).
 
-- `POST SERVER_URL`, `Content-Type: application/json`, optional `X-Api-Key`.
-- Any 2xx response counts as success. Anything else, or no response, is retried.
-- Kestrel must listen on `0.0.0.0` (not localhost only), and Windows Firewall must allow the
-  port. The PC needs a fixed LAN IP (DHCP reservation). mDNS `.local` names aren't
-  supported for the server URL.
+| Path | Writer | Contents |
+|------|--------|----------|
+| `state` | device | `{lock, since, firmware}`. `lock` is `locked`, `unlocked`, `unknown`, `uncalibrated` or `sensor_error`. `since` is a server timestamp in ms. |
+| `lastSeen` | device | Server timestamp (ms) of the last write |
+| `live` | device | `{x, y, z}` in µT, only during a calibration session |
+| `config/calibration` | app | `{unlocked:{x,y,z}, locked:{x,y,z}, savedAt}` |
+| `config/liveNonce` | app | Any new integer opens or extends a calibration session |
 
-### Planned classification approach (server side)
+### Access rules
 
-1. Record a reference `(x, y, z)` reading for the locked position and one for unlocked.
-2. Classify each reading by the **nearest reference vector**, and report "unknown" if it's far
-   from both.
-3. Use the full vector, not just `magnitude`. Rotating a magnet can change its direction
-   much more than its strength.
+`firebase/database.rules.json`: only UIDs listed as `true` under `/allowedUsers` can read or
+write `/devices`. `/allowedUsers` can't be read or written by any client, only edited in the
+console. Sign-up is disabled in the Auth settings, so the public API key can't be used to
+create accounts.
+
+- **An allow-list in data, not UIDs hard-coded in the rules.** The rules file stays generic
+  and committable. Adding a phone or replacing the device account is a console data edit,
+  not a rules deploy.
+- **Device and user can write the same paths.** Per-path write rules (device-only `state`,
+  app-only `config`) would be tighter. With two trusted accounts in one household, it isn't
+  worth it yet (section 9).
+- **The app uses the first device under `/devices`.** It's built for one door.
+
+### Sign-in methods
+
+- **Device: email/password only.** It has no screen for an OAuth flow, and FirebaseClient's
+  `UserAuth` is the simplest fit.
+- **People: Google or email/password.** Google avoids yet another password. It uses the
+  `google_sign_in` plugin (7.x: `initialize()` once, then `authenticate()`), and passes its
+  ID token to Firebase. On mobile, FlutterFire has no Google flow of its own.
+- **No Apple sign-in.** It was added and then removed the same day: it needs the paid Apple
+  Developer Program, and extra Apple setup for Android. Apple's App Store rules require it
+  wherever Google sign-in is offered, so add it back if the app is ever published there.
+  FlutterFire's `signInWithProvider(AppleAuthProvider())` is the simplest route.
+- **The allow-list is the authorization, not the sign-in method.** Any provider can create a
+  Firebase account, but only allow-listed UIDs can read the data. Sign-up stays disabled.
+  A new Google account is let in by briefly re-enabling sign-up for its first sign-in.
+  The app shows the UID to allow-list when access is denied. That adds a small console chore
+  per new person, in return for keeping strangers from creating accounts.
 
 ## 7. Build and tooling
 
@@ -211,8 +335,14 @@ The full payload, an example and a C# `record` are in
   this size, gives reproducible builds from one `platformio.ini`, and works in VS Code and
   from the command line.
 - First verified build: PlatformIO Core 6.2.0, `espressif32` platform 9.0.0, Arduino-ESP32
-  core 4.0.0, ESP32-S3 target. It builds with no warnings. RAM use is 15%. Flash use is
-  76% of the 1.25 MB app partition.
+  core 4.0.0 (ESP-IDF 6.1.1), ESP32-S3 target. Firmware 2.0 (Firebase) uses 16% of RAM and
+  **89.6% of the 1.25 MB app partition** (1.0 was 76%). TLS and FirebaseClient added about
+  175 KB. Our code builds with no warnings. FirebaseClient 2.2.15 emits one
+  `-Wheader-guard` warning from its own `AccessToken.h`. It's harmless, and we don't patch
+  the library.
+- **Dependencies** go in `lib_deps` in `platformio.ini`: only `mobizt/FirebaseClient @ ^2.2.13`.
+  `-DENABLE_USER_AUTH -DENABLE_DATABASE` are build flags, not `#define`s in a source file,
+  so the library's own translation units see them too.
 - **Flash size is overridden to 4 MB.** The `esp32-s3-devkitc-1` board definition
   assumes the 8 MB N8 module and its 8 MB partition table. Our board has 4 MB, so
   `platformio.ini` sets `board_upload.flash_size = 4MB` and
@@ -220,8 +350,9 @@ The full payload, an example and a C# `record` are in
   the image header makes the chip boot-loop before `setup()` runs. `default.csv` is
   Arduino-ESP32's standard 4 MB table: two 1.25 MB OTA app slots, SPIFFS and a coredump
   partition. We kept OTA slots instead of using a bigger single-app table (`huge_app.csv`),
-  so OTA updates stay possible. The firmware fits with about 300 KB to spare. If it
-  outgrows 1.25 MB, switch tables and record the trade-off here.
+  so OTA updates stay possible. The firmware fits with about 135 KB to spare. If it
+  outgrows 1.25 MB, switch to `min_spiffs.csv` (two ~1.9 MB OTA slots, smaller SPIFFS, which
+  we don't use) and record the trade-off here.
 - PlatformIO is installed in its own virtual environment at `~/.platformio/penv` (where the
   official installer puts it), not in the global Python packages.
 - **`ARDUINO_USB_CDC_ON_BOOT=1`** sends `Serial` to the S3's native USB port, which is
@@ -241,18 +372,31 @@ The full payload, an example and a C# `record` are in
 
 | What | Status |
 |------|--------|
-| Firmware compiles | ✅ 2026-12-19, no warnings |
+| Firmware compiles | ✅ 2026-12-20 (2.0, Firebase). No warnings in our code. |
 | Runs on real hardware | ⚠️ First flash boot-looped (8 MB image on a 4 MB chip). Fixed by the 4 MB override; awaiting a re-test. |
+| Firebase sign-in, stream, writes on hardware | ❌ not tested. Needs the Firebase project (`firebase/README.md`). |
+| Classifier | Logic reviewed only. Not unit-tested or tested with a real lock. |
 | QMC5883P register values | Checked against 2 community drivers. Not yet checked against the QST datasheet or real hardware. |
-| C# server | ❌ not written |
+| Flutter app | ✅ 2026-12-20: `flutter analyze` clean, debug APK builds (Flutter 3.50.3 / Dart 3.14.3). ❌ Not yet run on a phone. iOS not built (needs a Mac). |
+| Google sign-in | ⚠️ Configured (provider on, debug SHA-1/256 registered, OAuth clients in config, iOS URL scheme set). Not yet tried on a device. |
 
 ## 9. Open items
 
 - Test on hardware. Confirm that `[mag] found QMC5883P at 0x2C` appears and the readings look
   sane.
+- Run the app on an Android phone; build for iOS on a Mac.
+- Register a release signing key (and its SHA fingerprints) before distributing the APK
+  beyond debug installs.
+- End-to-end test: calibrate, turn the lock, check that the state flips once per turn, and
+  check `unknown` with the magnet removed and offline with the device unplugged.
+- Tune the classifier thresholds (`LOCK_T_*`, `OFF_AXIS_MAX_FRACTION`, `DEBOUNCE_MS`) on the
+  real lock.
+- Unit-test `Classifier` (it's pure logic) with PlatformIO's native test runner.
+- Tighter database rules: device-only `state`/`lastSeen`/`live`, app-only `config`, and
+  value validation.
+- Push notifications (e.g. "left unlocked for 10 min") would need Cloud Functions, FCM, an
+  APNs key and the Blaze plan.
 - Make the QMC5883P range configurable (2/8/12/30 G) in case the mounted magnet overflows ±8 G.
-- Write the C# server: ingest endpoint, storage, calibration UI or flow, classification,
-  alerts, and "device offline" detection from missing heartbeats.
 - Consider OTA firmware updates once the device is mounted somewhere hard to reach.
 - If it ever runs on battery: deep sleep with wake-on-interrupt (DRDY or a threshold) and
   modem sleep. That changes the reporting design substantially.
@@ -262,6 +406,74 @@ The full payload, an example and a C# `record` are in
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-20: Commit as we go
+
+- `CLAUDE.md` now says to commit work as it's done, not only on request. The rule that every
+  commit updates this file is unchanged. Before this, nothing from the Firebase/app work had
+  been committed, so the next commit covers all of the 2026-12-20 entries below.
+
+### 2026-12-20: Apple sign-in removed; app analysed with Flutter 3.50
+
+- Removed Apple sign-in (code and setup docs) at the user's request. Reasons in section 6,
+  "Sign-in methods".
+- Installed Flutter 3.50.3 (user-level, at `~/develop/flutter`; not on PATH) and generated
+  the `android/` and `ios/` folders with `flutter create --org com.giplgwm`. That gives the
+  Android package `com.giplgwm.door_lock`; Firebase and the SHA fingerprints are tied to it.
+- The first `flutter analyze` found two problems in the never-compiled code. Our `LockState`
+  enum clashed with Flutter's own `LockState` widget, so it's now `DoorState`. And
+  `package:flutter/material.dart` is deprecated since Flutter 3.47: the app now imports
+  `package:material_ui/material_ui.dart` and depends on `material_ui: ^1.1.0`, as Flutter's
+  own project template does.
+- Ran `flutterfire configure` against `door-lock-tracking`. It registered the Android and iOS
+  apps in Firebase and wired the Google Services Gradle plugin into `android/`. Added the
+  debug key's SHA-1 and SHA-256 to the Android app with the Firebase CLI, and re-ran the
+  configure step so `google-services.json` has the OAuth clients. On Windows, FlutterFire
+  doesn't write `GoogleService-Info.plist`, so the iOS Google URL scheme was added to
+  `Info.plist` by hand, from `iosClientId`. The platform folders are now committed (section 2).
+- The first APK build failed because Gradle couldn't install NDK 28.2. The newest Android
+  command-line tools replaced `sdkmanager` with an `android` CLI, which spells packages with
+  a `/` (`ndk/28.2.13676358`), and Gradle's automatic install still uses the old `ndk;…` form.
+  Installing it with `android sdk install` fixed it (`app/README.md`). Debug APK builds.
+
+### 2026-12-20: Google and Apple sign-in in the app
+
+- Added Google (`google_sign_in` ^7.2.0) and Apple (FlutterFire `AppleAuthProvider`) sign-in
+  next to email/password, in a new `app/lib/auth.dart`. Cancelling a sign-in sheet is silent,
+  and known Firebase errors get readable messages.
+- When the database denies access, the status screen now shows the account's UID with a copy
+  button, because Google/Apple UIDs only exist after the first sign-in.
+- `firebase/README.md` has the provider setup: Android SHA fingerprints, the iOS URL scheme,
+  the Apple capability and App ID, the optional Android Services ID and key, and how to
+  let a new account in while sign-up is disabled (section 6, "Sign-in methods").
+- The device still uses email/password; nothing changed in the firmware.
+
+### 2026-12-20: Phone app via Firebase; the device now classifies (firmware 2.0)
+
+- **Why:** the goal changed from "readings to a C# server on the PC" to "an iOS + Android app
+  that shows locked/unlocked from anywhere and runs a calibration flow". Push notifications
+  weren't wanted. The C# server had never been written.
+- **Firebase Realtime Database replaces the C# server** as the link between device and app.
+  A phone can't receive HTTP, and away-from-home access needs a relay. RTDB on the free plan
+  gives live updates both ways with nothing to host (section 2).
+- **The device classifies** with stored reference vectors, hysteresis, debounce and an
+  `unknown` state, and sends only state changes plus a 5-minute heartbeat. This reverses
+  "server classifies" (section 2). Calibration still changes without reflashing, via
+  `config/calibration`.
+- **Calibration is declarative:** the app captures averaged live readings and writes the
+  references; the device stores them in NVS (section 5.4). Commands were rejected because
+  stale ones would run at the wrong time.
+- **FirebaseClient** becomes the first library dependency. TLS uses the core's built-in CA
+  bundle instead of the library examples' `setInsecure()`. Flash use went from 76% to 89.6%
+  (section 7).
+- **Removed:** the `change`/`settled`/10 s heartbeat logic, the raw-vector JSON payload,
+  `SERVER_URL`/`API_KEY`, and the C# contract in `firmware/README.md`.
+- **Added:** a Flutter app in `app/` (sign in, status, calibrate), and `firebase/` with the
+  rules and setup steps. The app hasn't been compiled yet (section 8).
+- `secrets.h` gained the Firebase settings, and `config.h` stops the build with an `#error` if
+  they're missing. The `CLAUDE.md` rule changed from "never read or commit `secrets.h`" to
+  "never commit": the file now needs editing when the setup changes, and the Wi-Fi password
+  ending up in a session transcript was judged an acceptable trade-off.
 
 ### 2026-12-19: Build for 4 MB flash (fixes boot loop)
 
