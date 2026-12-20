@@ -80,6 +80,7 @@ uint32_t cooldownUntilMs = 0;
 uint32_t lastLiveMs = 0;
 bool haveLive = false;
 Vec3 latestLive{};
+bool liveOverflow = false;  // any offered sample overflowed since the last send
 
 // health (for link())
 bool lastResultError = false;
@@ -264,8 +265,10 @@ void sendHeartbeat(uint32_t now) {
 
 void sendLive(uint32_t now) {
   lastLiveMs = now;
-  char json[96];
-  snprintf(json, sizeof(json), "{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f}", latestLive.x, latestLive.y, latestLive.z);
+  char json[112];
+  snprintf(json, sizeof(json), "{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"overflow\":%s}", latestLive.x, latestLive.y,
+           latestLive.z, liveOverflow ? "true" : "false");
+  liveOverflow = false;  // sticky between sends, so a brief overflow isn't missed by the app
   startOp(Op::Live, "live", now);
   db.set<object_t>(aClient, basePath + "/live", object_t(String(json)), onResult, inFlightUid);
 }
@@ -349,9 +352,10 @@ bool liveActive(uint32_t now) {
   return liveOn;
 }
 
-void offerLive(const Vec3 &v) {
+void offerLive(const Vec3 &v, bool overflow) {
   latestLive = v;
   haveLive = true;
+  if (liveOn) liveOverflow |= overflow;  // only during a session, so a new one starts clean
 }
 
 void loop(uint32_t now) {

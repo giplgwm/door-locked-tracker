@@ -29,9 +29,12 @@ const char *lockStateName(LockState s);
 class Classifier {
  public:
   // Returns false (and stays uncalibrated) if the references are too close together.
-  bool setReferences(const Vec3 &unlocked, const Vec3 &locked);
+  // overflowIsLocked: the unlocked reference was captured without the sensor overflowing, so
+  // an overflowing reading can only mean the magnet is closer than that: locked.
+  bool setReferences(const Vec3 &unlocked, const Vec3 &locked, bool overflowIsLocked);
   void clearReferences();
   bool calibrated() const { return _calibrated; }
+  bool overflowIsLocked() const { return _overflowIsLocked; }
 
   // Locked above lockAbove, unlocked below unlockBelow. Returns false (and keeps the current
   // thresholds) unless 0 < unlockBelow < lockAbove < 1.
@@ -43,6 +46,10 @@ class Classifier {
   // Feed one smoothed sample. Returns true when the reported state changes.
   bool update(const Vec3 &v, uint32_t nowMs);
 
+  // Feed one sample that overflowed the sensor's range: locked if overflowIsLocked, else
+  // unknown, through the same debounce. Returns true when the reported state changes.
+  bool updateOverflow(uint32_t nowMs);
+
   // Reports SensorError immediately (no debounce). Returns true if the state changed.
   bool setSensorError();
 
@@ -52,9 +59,11 @@ class Classifier {
 
  private:
   LockState classify(const Vec3 &v);
+  bool consider(LockState c, uint32_t nowMs);  // debounce a classification
   bool report(LockState s);
 
   bool _calibrated = false;
+  bool _overflowIsLocked = false;
   Vec3 _u{}, _axis{};  // axis = L - U
   float _axisLen2 = 0, _axisLen = 0;
   float _lockAbove = LOCK_T_HIGH, _unlockBelow = LOCK_T_LOW;

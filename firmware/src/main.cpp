@@ -43,7 +43,13 @@ LockState publishedState = LockState::Uncalibrated;
 
 struct Calibration {
   Vec3 unlocked, locked;
+  bool overflowIsLocked;  // config/calibration/unlockedOverflow is false (section 5.2)
 };
+struct CalibrationV1 {  // NVS layout before 2.5: no overflow flag
+  Vec3 unlocked, locked;
+};
+
+enum class Sample : uint8_t { None, InRange, Overflow };
 
 struct Thresholds {
   float lockAbove, unlockBelow;
@@ -75,13 +81,15 @@ void initSensor(uint32_t now) {
   }
 }
 
-// Returns true when a new filtered sample is available.
-bool sampleSensor(uint32_t now) {
+// InRange: a new filtered sample is available. Overflow: the sensor's range was exceeded;
+// the sample's values are meaningless, so it's kept out of the filter (and out of the
+// warm-up count), and `filtered` still holds the last in-range value.
+Sample sampleSensor(uint32_t now) {
   if (!magOk) {
     if (now - lastMagInitMs >= SENSOR_RETRY_MS) initSensor(now);
-    return false;
+    return Sample::None;
   }
-  if (now - lastSampleMs < SAMPLE_INTERVAL_MS) return false;
+  if (now - lastSampleMs < SAMPLE_INTERVAL_MS) return Sample::None;
   lastSampleMs = now;
 
   MagReading r;
@@ -91,10 +99,11 @@ bool sampleSensor(uint32_t now) {
       magOk = false;
       initSensor(now);
     }
-    return false;
+    return Sample::None;
   }
   readFailures = 0;
   lastRaw = r;
+  if (r.overflow) return Sample::Overflow;
 
   if (sampleCount == 0) {
     filtered = {r.x, r.y, r.z};
@@ -104,12 +113,27 @@ bool sampleSensor(uint32_t now) {
     filtered.z += FILTER_ALPHA * (r.z - filtered.z);
   }
   if (sampleCount < UINT32_MAX) sampleCount++;
-  return true;
+  return Sample::InRange;
 }
 
 // ------------------------------------------------------------------ calibration storage
 
 bool sameVec(const Vec3 &a, const Vec3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+
+bool sameCal(const Calibration &a, const Calibration &b) {
+  return sameVec(a.unlocked, b.unlocked) && sameVec(a.locked, b.locked) && a.overflowIsLocked == b.overflowIsLocked;
+}
+
+bool readStoredCal(Calibration *out) {
+  const size_t len = prefs.getBytesLength("cal");
+  if (len == sizeof(Calibration)) return prefs.getBytes("cal", out, sizeof(*out)) == sizeof(*out);
+  CalibrationV1 v1;
+  if (len == sizeof(v1) && prefs.getBytes("cal", &v1, sizeof(v1)) == sizeof(v1)) {
+    *out = {v1.unlocked, v1.locked, false};  // unknown whether unlocked overflowed: don't assume
+    return true;
+  }
+  return false;
+}
 
 void applyCalibration(const Calibration *cal, bool persist) {
   if (!cal) {
@@ -118,20 +142,21 @@ void applyCalibration(const Calibration *cal, bool persist) {
     if (persist) prefs.remove("cal");
     return;
   }
-  if (!classifier.setReferences(cal->unlocked, cal->locked)) {
+  if (!classifier.setReferences(cal->unlocked, cal->locked, cal->overflowIsLocked)) {
     Serial.printf("[cal] rejected: locked and unlocked readings are less than %.0f uT apart\n",
                   (double)MIN_CAL_SEPARATION_UT);
     if (persist) prefs.remove("cal");
     return;
   }
-  Serial.printf("[cal] unlocked=(%.1f, %.1f, %.1f) locked=(%.1f, %.1f, %.1f)\n", cal->unlocked.x, cal->unlocked.y,
-                cal->unlocked.z, cal->locked.x, cal->locked.y, cal->locked.z);
+  Serial.printf("[cal] unlocked=(%.1f, %.1f, %.1f) locked=(%.1f, %.1f, %.1f), overflow means %s\n",
+                cal->unlocked.x, cal->unlocked.y, cal->unlocked.z, cal->locked.x, cal->locked.y, cal->locked.z,
+                cal->overflowIsLocked ? "locked" : "unknown");
   if (persist) prefs.putBytes("cal", cal, sizeof(*cal));
 }
 
 void loadCalibration() {
   Calibration cal;
-  if (prefs.getBytesLength("cal") == sizeof(cal) && prefs.getBytes("cal", &cal, sizeof(cal)) == sizeof(cal)) {
+  if (readStoredCal(&cal)) {
     applyCalibration(&cal, false);
   } else {
     Serial.println("[cal] no stored calibration");
@@ -211,6 +236,15 @@ bool findNumber(const char *s, const char *e, const char *key, double *out) {
   return true;
 }
 
+bool findBool(const char *s, const char *e, const char *key, bool *out) {
+  const char *v = findValue(s, e, key);
+  if (!v) return false;
+  if (e - v >= 4 && strncmp(v, "true", 4) == 0) *out = true;
+  else if (e - v >= 5 && strncmp(v, "false", 5) == 0) *out = false;
+  else return false;
+  return true;
+}
+
 bool findVec(const char *s, const char *e, const char *key, Vec3 *out) {
   const char *ob, *oe;
   double x, y, z;
@@ -259,22 +293,36 @@ void onConfig(const char *json) {
   Calibration cal;
   const bool have = findObject(s, e, "calibration", &cb, &ce) && findVec(cb, ce, "unlocked", &cal.unlocked) &&
                     findVec(cb, ce, "locked", &cal.locked);
+  if (have) {
+    // Overflow counts as locked only if the app recorded that the unlocked capture didn't
+    // overflow. Missing (older app or calibration) means we don't know: overflow -> unknown.
+    bool unlockedOverflow = true;
+    findBool(cb, ce, "unlockedOverflow", &unlockedOverflow);
+    cal.overflowIsLocked = !unlockedOverflow;
+  }
 
   Calibration stored;
-  const bool haveStored = classifier.calibrated() && prefs.getBytes("cal", &stored, sizeof(stored)) == sizeof(stored);
-  if (have && haveStored && sameVec(cal.unlocked, stored.unlocked) && sameVec(cal.locked, stored.locked)) return;
+  const bool haveStored = classifier.calibrated() && prefs.getBytesLength("cal") == sizeof(stored) &&
+                          prefs.getBytes("cal", &stored, sizeof(stored)) == sizeof(stored);
+  if (have && haveStored && sameCal(cal, stored)) return;
   if (!have && !classifier.calibrated()) return;
   applyCalibration(have ? &cal : nullptr, true);
 }
 
 // ------------------------------------------------------------------ state
 
-void updateState(uint32_t now, bool newSample) {
+void updateState(uint32_t now, Sample sample) {
   if (!magOk) {
     classifier.setSensorError();
-  } else if (newSample && sensorReady()) {
+  } else if (sample == Sample::Overflow) {
+    // No warm-up needed: the verdict doesn't use the filter. So a device that boots with
+    // the lock already locked (and overflowing) still reports.
+    classifier.updateOverflow(now);
+    // Live shows the last in-range smoothed value, or the raw one if there's none yet.
+    cloud::offerLive(sampleCount > 0 ? filtered : Vec3{lastRaw.x, lastRaw.y, lastRaw.z}, true);
+  } else if (sample == Sample::InRange && sensorReady()) {
     classifier.update(filtered, now);
-    cloud::offerLive(filtered);
+    cloud::offerLive(filtered, false);
   } else if (!sensorReady()) {
     return;  // still warming up: keep the previous state
   }
@@ -339,7 +387,7 @@ void updateLed() {
 void printStatus(uint32_t now) {
   if (PRINT_INTERVAL_MS == 0 || now - lastPrintMs < PRINT_INTERVAL_MS) return;
   lastPrintMs = now;
-  if (!sensorReady()) return;
+  if (!magOk || (!sensorReady() && !lastRaw.overflow)) return;
 
   const float m = sqrtf(filtered.x * filtered.x + filtered.y * filtered.y + filtered.z * filtered.z);
   Serial.printf("[mag] x=%8.2f y=%8.2f z=%8.2f |B|=%8.2f uT", filtered.x, filtered.y, filtered.z, m);
@@ -390,8 +438,8 @@ void setup() {
 
 void loop() {
   const uint32_t now = millis();
-  const bool newSample = sampleSensor(now);
-  updateState(now, newSample);
+  const Sample sample = sampleSensor(now);
+  updateState(now, sample);
   ensureWifi(now);
   cloud::loop(now);
   updateLed();

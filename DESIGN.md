@@ -146,9 +146,11 @@ ready, bit 1 = overflow). Sensitivity at ±8 G is 3750 LSB/G, which is 37.5 LSB/
 
 - **±8 G range.** A magnet a few centimetres away easily exceeds the ±2 G range, which
   saturates the reading and destroys the information we need. ±8 G still resolves about
-  0.03 µT, far finer than needed. If the magnet ends up mounted very close, the firmware
-  reports `overflow: true`. The fix is then to move the magnet or switch to the 12 G or 30 G
-  range (not yet configurable, see [open items](#9-open-items)).
+  0.03 µT, far finer than needed. If the magnet ends up mounted very close, the chip sets
+  its overflow flag. Since 2.5 that's handled: overflowed samples skip the filter and count
+  as locked when the unlocked reading was in range (section 5.2). Overflow at the unlocked
+  position still needs the magnet moved, or the 12 G or 30 G range (not yet configurable,
+  see [open items](#9-open-items)).
 - **Highest oversampling (OSR=8) and 50 Hz output.** This gives the lowest noise. The lock
   turns over hundreds of milliseconds, so 50 Hz is plenty.
 - **Normal mode rather than continuous.** Normal mode measures at the configured ODR.
@@ -169,6 +171,11 @@ Code: `firmware/src/main.cpp`. Tunables: `firmware/include/config.h`.
   An EMA needs no buffer and has one tuning knob.
 - The first **5 samples** (`WARMUP_SAMPLES`) after start-up or a re-init only warm up the
   filter. Nothing is reported until then, so the first report isn't a half-settled value.
+- **Overflowed samples are kept out of the filter** and out of the warm-up count. Their
+  values are whatever the chip outputs past its range (clipped, wrapped or garbage: unknown
+  without the QST datasheet), so averaging them in would leave distorted values in the
+  filter for several samples after the field came back into range. While overflowing,
+  `filtered` holds the last in-range value, and the filter resumes from it.
 - After **10 consecutive I2C failures** the sensor is treated as lost and re-initialised.
   If it's missing entirely, detection is retried every 5 s. A loose connector then recovers
   on its own, without a reboot.
@@ -218,6 +225,26 @@ turning a magnet can change its direction more than its strength.
   the calibrated point the field's direction keeps changing, and the off-line part grows
   with the field's strength. A fixed limit would bring back the `unknown`-when-closer
   problem.
+- **Overflow counts as locked if the unlocked reading was in range** (firmware 2.5). An
+  overflowed sample skips `t` entirely and goes to the debounce as `locked`.
+  - *Why it holds:* overflow needs over 8 G on an axis, and in this mounting only the
+    magnet near its closest point makes that. If the unlocked position doesn't overflow,
+    overflow can't be unlocked, and it's beyond the locked cutoff (whether or not the locked
+    position itself overflows). It also means we never depend on the chip's out-of-range
+    values.
+  - *How the device knows:* the app records whether any `live` reading during the unlocked
+    capture had `overflow: true` and saves `unlockedOverflow` with the calibration. The
+    device enables the rule only if it's explicitly `false`. If it's `true` or missing
+    (calibrations from before 2.5, or an app that captured from older firmware without the
+    flag), overflow reads `unknown` instead: the reading can't be trusted, so we don't guess.
+  - *No warm-up:* the overflow verdict doesn't use the filter, so a device that boots with
+    the lock already locked and overflowing reports straight away.
+  - *Accepted risk:* a strong stray magnet held to the sensor (a phone with MagSafe, a
+    tool, deliberate tampering) also reads `locked`, and a false "locked" is the worse error
+    for a lock monitor. Without the rule such a reading would usually read `unknown`. A
+    guard (count overflow as locked only if the last in-range reading was heading towards
+    locked) was suggested and not chosen. Revisit it if a stray magnet turns out to be a
+    real risk.
 - **A fallen-off magnet reads `unlocked`, not `unknown`, in this mounting.** At 5–6″ the
   magnet adds little to Earth's background, so losing it moves the reading only slightly
   below `t = 0`. That fails towards "unlocked", the state that prompts someone to check
@@ -235,7 +262,7 @@ The device writes **only on a state change, plus a heartbeat**.
 |-------|---------|-----|
 | `state` + `lastSeen` | Boot (after warm-up) and every debounced state change | The app needs the state, nothing else. One write per lock turn. |
 | `lastSeen` | 5 min with no other write (`HEARTBEAT_INTERVAL_MS`) | Lets the app tell "door untouched" apart from "device dead". The app shows offline after 15 min (3 missed heartbeats). It was 10 s on the LAN design; a cloud write every 10 s would be wasteful, and nobody needs second-level liveness for a door. |
-| `live` | ~4 Hz, only during a calibration session | The app averages these to capture reference vectors. |
+| `live` | ~4 Hz, only during a calibration session | The app averages these to capture reference vectors, and uses `overflow` to set `unlockedOverflow`. The flag is sticky between writes (true if any sample since the last write overflowed), so a brief overflow between the 4 Hz writes isn't missed. |
 
 - **Latest value wins, retried with back-off, no queue.** Only the *current* state matters.
   If the state changes again while a write is failing, the newer state is sent instead.
@@ -283,9 +310,18 @@ The app does the capture. The device only stores and applies the result.
    readings (about 8 samples of the already-smoothed value). Capture is only enabled while
    readings are fresh (one within the last 3 s), and it averages only readings that arrive
    during the 2 s window; with fewer than 3 it fails and asks for a refresh.
-3. The app writes `config/calibration` = `{unlocked, locked}`. The device's stream fires, the
-   device fetches `config`, stores the vectors in NVS (`Preferences`, namespace `door`) and
-   re-classifies.
+3. The app writes `config/calibration` = `{unlocked, locked, unlockedOverflow,
+   lockedOverflow}`. The device's stream fires, the device fetches `config`, stores the
+   vectors and the overflow rule in NVS (`Preferences`, namespace `door`) and re-classifies.
+   - Each overflow flag is `true` if any reading in that capture window overflowed, `false`
+     if every reading carried the flag and none overflowed, and left out if a reading had no
+     flag (firmware before 2.5). Only `unlockedOverflow` affects the device (section 5.2).
+   - If the unlocked capture overflowed, the app shows a warning to move the magnet or sensor
+     apart, but still allows saving: the calibration then works without the overflow rule.
+   - A locked capture that overflowed is fine. Its vector is the last in-range smoothed value,
+     which is what `live` carries while overflowing.
+   - The NVS record grew a flag in 2.5. A 2.4-format record still loads, with the rule off,
+     until the first config fetch rewrites it.
 4. Optionally, the user adjusts the detection thresholds on the same screen. The app writes
    `config/thresholds` = `{lockAbove, unlockBelow}` ("Use defaults" removes it), and the
    device applies and stores them the same way (section 5.2). The thresholds are a separate
@@ -468,8 +504,8 @@ Everything for one sensor lives under `/devices/<deviceId>/`. Examples are in
 |------|--------|----------|
 | `state` | device | `{lock, since, firmware}`. `lock` is `locked`, `unlocked`, `unknown`, `uncalibrated` or `sensor_error`. `since` is a server timestamp in ms. |
 | `lastSeen` | device | Server timestamp (ms) of the last write |
-| `live` | device | `{x, y, z}` in µT, only during a calibration session |
-| `config/calibration` | app | `{unlocked:{x,y,z}, locked:{x,y,z}, savedAt}` |
+| `live` | device | `{x, y, z, overflow}`, x/y/z in µT, only during a calibration session. `overflow`: any sample since the last write exceeded the range; x/y/z are then the last in-range value. |
+| `config/calibration` | app | `{unlocked:{x,y,z}, locked:{x,y,z}, unlockedOverflow, lockedOverflow, savedAt}`. The overflow flags are optional booleans (section 5.4). |
 | `config/thresholds` | app | Optional `{lockAbove, unlockBelow}` on `t`. Absent or invalid: the firmware's `config.h` defaults (0.30/0.15; section 5.2) |
 | `config/liveNonce` | app | Any new integer opens or extends a calibration session (capped at 5 min, then a 15 min cooldown; section 5.4) |
 
@@ -512,7 +548,7 @@ create accounts.
   from the command line.
 - First verified build: PlatformIO Core 6.2.0, `espressif32` platform 9.0.0, Arduino-ESP32
   core 4.0.0 (ESP-IDF 6.1.1), ESP32-S3 target. Firmware 2.0 (Firebase) uses 16% of RAM and
-  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%; 2.3 is 89.9%; 2.4 is 90.0%). TLS and FirebaseClient added about
+  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%; 2.3 is 89.9%; 2.4 and 2.5 are 90.0%). TLS and FirebaseClient added about
   175 KB. Our code builds with no warnings. FirebaseClient 2.2.15 emits one
   `-Wheader-guard` warning from its own `AccessToken.h`. It's harmless, and we don't patch
   the library.
@@ -548,15 +584,15 @@ create accounts.
 
 | What | Status |
 |------|--------|
-| Firmware compiles | ✅ 2026-12-20 (2.4, thresholds from the app; 90.0% of the app partition). No warnings in our code. |
+| Firmware compiles | ✅ 2026-12-20 (2.5, overflow handling; 90.0% of the app partition). No warnings in our code. |
 | Calibration session cap | ✅ 2026-12-20 on hardware, with a test build (60 s cap, 30 s cooldown) and `liveNonce` bumped every ~18 s from the Firebase CLI: opened, extended up to the cap, cut off at 60 s, a bump during the cooldown ignored, reopened after it; `live` was being written during the reopened session. A single bump closed on its own after 45 s with no cooldown. The real 2.3.0 build then booted and opened a session on a bump. The 5/15 min values themselves weren't timed on hardware. |
 | Back-off | ✅ Stream back-off verified on hardware with a denied path. ⚠️ Sign-in back-off not yet tested on hardware. |
 | Runs on real hardware | ✅ 2026-12-20: boots, finds the QMC5883P at 0x2C, readings steady (~9 µT background). |
 | Firebase sign-in, stream, writes on hardware | ✅ 2026-12-20: sign-in, state write and config stream work; a calibration saved from the app arrived and was stored (on 2.1). 2.2 broke config delivery (section 5.5); fixed in 2.3, where `liveNonce` changes arrive again. A calibration save on 2.3 not yet re-tested from the app. |
 | Status LED | ⚠️ Serial log shows `offline` → `online` as expected. The physical LED and the error pattern haven't been checked by eye yet. |
-| Classifier | Logic reviewed only. Not unit-tested or tested with a real lock. The 2.4 thresholds (and the inch figures in section 5.2) come from a dipole estimate, not from measurements. Thresholds from the app not yet tried on hardware. |
+| Classifier | Logic reviewed only. Not unit-tested or tested with a real lock. The 2.4 thresholds (and the inch figures in section 5.2) come from a dipole estimate, not from measurements. Thresholds from the app not yet tried on hardware. Overflow handling (2.5) not tested: it needs the magnet close enough to overflow. |
 | QMC5883P register values | Checked against 2 community drivers. Not yet checked against the QST datasheet or real hardware. |
-| Flutter app | ✅ 2026-12-20: `flutter analyze` clean, debug APK builds (Flutter 3.50.3 / Dart 3.14.3), including the on-demand live readings change, the session-cap hint and the thresholds card. ❌ Not yet run on a phone, so the refresh cap and lock-change bump are untested. iOS not built (needs a Mac). |
+| Flutter app | ✅ 2026-12-20: `flutter analyze` clean, debug APK builds (Flutter 3.50.3 / Dart 3.14.3), including the on-demand live readings change, the session-cap hint, the thresholds card and the overflow flags. ❌ Not yet run on a phone, so the refresh cap and lock-change bump are untested. iOS not built (needs a Mac). |
 | Google sign-in | ⚠️ Configured (provider on, debug SHA-1/256 registered, OAuth clients in config, iOS URL scheme set). Not yet tried on a device. |
 
 ## 9. Open items
@@ -576,7 +612,9 @@ create accounts.
   values the `config.h` defaults. `OFF_AXIS_MAX_FRACTION` and `DEBOUNCE_MS` are still
   compile-time only.
 - Check whether the mounted magnet overflows ±8 G at 1–2″ (a 10×3 mm neodymium disc is
-  roughly 9 G at 1.5″ and over 20 G at 1″); see the range item below.
+  roughly 9 G at 1.5″ and over 20 G at 1″). Overflow when locked is handled since 2.5;
+  check that the device reports `locked` there, and that the unlocked position stays in
+  range.
 - Unit-test `Classifier` (it's pure logic) with PlatformIO's native test runner.
 - Tighter database rules: device-only `state`/`lastSeen`/`live`, app-only `config`, and
   value validation.
@@ -592,6 +630,22 @@ create accounts.
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-20: Overflow counts as locked when unlocked was in range (firmware 2.5)
+
+- **`live` carries `overflow`**, true if any sample since the previous write exceeded the
+  sensor's range. While overflowing, x/y/z are the last in-range smoothed value.
+- **Overflowed samples are kept out of the smoothing filter** (section 5.1). Before, they
+  went straight in, and the chip's out-of-range values are unknown.
+- **Overflow counts as locked** when the calibration's `unlockedOverflow` is `false`; the
+  app sets it from the overflow flags seen during the unlocked capture. Otherwise overflow
+  reads `unknown` (section 5.2). *Why (the user's reasoning):* if unlocked doesn't overflow,
+  only the magnet near its closest point can overflow the sensor, so overflow means locked.
+- The app shows overflow in the live view, warns when the unlocked capture overflowed, and
+  notes that an overflowing locked capture is fine. It saves the flags only when the device
+  reported them, so a capture from older firmware can't switch the rule on unverified.
+- Not chosen: a guard against a stray magnet (section 5.2, "Accepted risk") and the 30 G
+  range. NVS still reads the 2.4 calibration record. Firmware 2.5.0.
 
 ### 2026-12-20: Thresholds fit the lever mounting and are set from the app (firmware 2.4)
 

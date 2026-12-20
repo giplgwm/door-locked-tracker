@@ -49,9 +49,9 @@ bytes, unless `DEVICE_ID` is set in `config.h`.
 
 | Path | When | Contents |
 |------|------|----------|
-| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.4.0"}` |
+| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.5.0"}` |
 | `lastSeen` | with every state write, and every 5 min | server timestamp (ms) |
-| `live` | ~4 Hz, only during a calibration session | `{"x": 112.43, "y": -35.10, "z": 48.77}` µT, smoothed |
+| `live` | ~4 Hz, only during a calibration session | `{"x": 112.43, "y": -35.10, "z": 48.77, "overflow": false}` µT, smoothed. `overflow` is true if any sample since the previous write exceeded the sensor's range; x/y/z are then the last in-range smoothed value. |
 
 `lock` is one of `locked`, `unlocked`, `unknown`, `uncalibrated` or `sensor_error`.
 
@@ -62,6 +62,8 @@ The device reads `/devices/<deviceId>/config`, which the app writes:
   "calibration": {
     "unlocked": {"x": 40.1, "y": -12.0, "z": 30.5},
     "locked":   {"x": 180.7, "y": 60.2, "z": -20.9},
+    "unlockedOverflow": false,
+    "lockedOverflow": true,
     "savedAt": 1766200000000
   },
   "thresholds": {"lockAbove": 0.3, "unlockBelow": 0.15},
@@ -72,6 +74,9 @@ The device reads `/devices/<deviceId>/config`, which the app writes:
 - The calibration is stored in flash (NVS), so the device classifies correctly after a reboot
   even before it's back online. The database is the source of truth: removing the calibration
   there makes the device report `uncalibrated`.
+- `unlockedOverflow: false` (the unlocked capture stayed in range) makes the device count an
+  overflowing reading as locked. Missing or `true`: overflow reads as `unknown`.
+  `lockedOverflow` is only a record; the device ignores it.
 - `thresholds` is optional. Without it, or if it isn't `0 < unlockBelow < lockAbove < 1`, the
   device uses the defaults in `config.h`. It's stored in NVS like the calibration.
 - Changing `liveNonce` opens a calibration session: `live` readings for 45 s. Each further
@@ -90,10 +95,14 @@ reference (`t = 1`), using the full 3-D vector:
 - `t` above 1 (magnet closer than at calibration) is still locked.
 - If the reading is far off that line, or well below the unlocked end (`t < −0.5`), it reports
   `unknown`.
+- A sample that overflows the sensor's range (±8 G) is kept out of the smoothing. It counts
+  as locked if the calibration says the unlocked reading didn't overflow, otherwise as
+  `unknown`.
 - A new state must hold for 500 ms before it's reported (debounce).
 
 The serial monitor prints `t` and the off-line distance every 500 ms. Use them when mounting
-the sensor. If `OVERFLOW` appears, the magnet is too close for the sensor's range.
+the sensor. `OVERFLOW` means the field is beyond the sensor's range; that's fine at the
+locked position, but not at unlocked.
 
 Default thresholds are in [include/config.h](include/config.h). The reasoning is in
 [DESIGN.md](../DESIGN.md#5-firmware-behaviour).

@@ -51,6 +51,7 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
 
   bool _firstLiveEvent = true; // the first event is whatever was left from the last session
   Vec3? _live;
+  bool _liveOverflow = false; // the sensor's range was exceeded; _live is the last in-range value
   DateTime? _liveAt;
 
   bool _firstLockEvent = true; // the first event is the current state, not a change
@@ -60,12 +61,17 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
 
   _Target? _capturing;
   final List<Vec3> _captureBuf = [];
+  bool _captureOverflow = false; // any reading in the capture window overflowed
+  bool _captureFlagMissing = false; // a reading had no overflow flag (firmware before 2.5)
   Vec3? _unlocked, _locked;
+  // null: not known, because the readings came from firmware without the overflow flag.
+  bool? _unlockedOverflow, _lockedOverflow;
   bool _saving = false;
   String? _message;
 
   // The calibration and thresholds the device is using (as stored in the database).
   Vec3? _savedUnlocked, _savedLocked;
+  bool _savedOverflowIsLocked = false; // saved unlockedOverflow is explicitly false
   Thresholds? _savedThr; // null: none saved, the firmware uses its defaults
   Thresholds? _editThr; // null: not edited, show the saved value
   bool _savingThr = false;
@@ -81,6 +87,7 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
       setState(() {
         _savedUnlocked = v is Map ? Vec3.fromJson(v['unlocked']) : null;
         _savedLocked = v is Map ? Vec3.fromJson(v['locked']) : null;
+        _savedOverflowIsLocked = v is Map && v['unlockedOverflow'] == false;
       });
     });
     _thrSub = widget.device.thresholds.onValue.listen((e) {
@@ -141,12 +148,21 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
       _firstLiveEvent = false;
       return;
     }
-    final v = Vec3.fromJson(e.snapshot.value);
+    final raw = e.snapshot.value;
+    final v = Vec3.fromJson(raw);
     if (v == null) return;
+    // Firmware 2.5+: true if any sample since the previous live write overflowed.
+    final flag = raw is Map ? raw['overflow'] : null;
+    final overflow = flag == true;
     setState(() {
       _live = v;
+      _liveOverflow = overflow;
       _liveAt = DateTime.now();
-      if (_capturing != null) _captureBuf.add(v);
+      if (_capturing != null) {
+        _captureBuf.add(v);
+        _captureOverflow |= overflow;
+        _captureFlagMissing |= flag is! bool;
+      }
     });
   }
 
@@ -161,6 +177,8 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
     setState(() {
       _capturing = target;
       _captureBuf.clear();
+      _captureOverflow = false;
+      _captureFlagMissing = false;
       _message = null;
     });
     await Future<void>.delayed(captureWindow);
@@ -172,10 +190,14 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
         _message = 'Not enough live readings arrived. Tap refresh and try again. Is the device online?';
       } else {
         final avg = Vec3.average(_captureBuf);
+        // An overflow seen is certain; "no overflow" needs every reading to carry the flag.
+        final overflow = _captureOverflow ? true : (_captureFlagMissing ? null : false);
         if (target == _Target.unlocked) {
           _unlocked = avg;
+          _unlockedOverflow = overflow;
         } else {
           _locked = avg;
+          _lockedOverflow = overflow;
         }
       }
       _capturing = null;
@@ -191,6 +213,10 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
       await widget.device.calibration.set({
         'unlocked': _unlocked!.toJson(),
         'locked': _locked!.toJson(),
+        // The device counts overflow as locked only if unlockedOverflow is false
+        // (DESIGN.md 5.2); left out when unknown. lockedOverflow is a record for people.
+        if (_unlockedOverflow != null) 'unlockedOverflow': _unlockedOverflow,
+        if (_lockedOverflow != null) 'lockedOverflow': _lockedOverflow,
         'savedAt': ServerValue.timestamp,
       });
       if (mounted) Navigator.of(context).pop();
@@ -259,7 +285,12 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
     final onRefresh = refreshAt == null ? _refresh : null;
 
     final String liveTitle, liveSubtitle;
-    if (_liveFresh) {
+    if (_liveFresh && _liveOverflow) {
+      liveTitle = 'Overflow: field beyond the sensor\'s range';
+      liveSubtitle = 'The magnet is very close. Last in-range reading: '
+          'x ${_live!.x.toStringAsFixed(1)}   y ${_live!.y.toStringAsFixed(1)}   '
+          'z ${_live!.z.toStringAsFixed(1)}';
+    } else if (_liveFresh) {
       liveTitle = '|B| = ${_live!.magnitude.toStringAsFixed(1)} µT';
       liveSubtitle = 'x ${_live!.x.toStringAsFixed(1)}   y ${_live!.y.toStringAsFixed(1)}   '
           'z ${_live!.z.toStringAsFixed(1)}';
@@ -317,6 +348,17 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
             value: _unlocked,
             busy: _capturing == _Target.unlocked,
             onCapture: _capturing == null && _liveFresh ? () => _capture(_Target.unlocked) : null,
+            note: _unlocked == null
+                ? null
+                : switch (_unlockedOverflow) {
+                    true => 'The sensor overflowed here, so it can\'t tell an unlocked door from a '
+                        'very close magnet: overflow will read as unknown. Move the magnet or sensor '
+                        'further apart and recapture.',
+                    null => 'The device didn\'t report overflow (firmware before 2.5), so overflow will '
+                        'read as unknown. Update the firmware and recapture to count it as locked.',
+                    false => null,
+                  },
+            noteIsError: true,
           ),
           _Step(
             number: 2,
@@ -324,6 +366,11 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
             value: _locked,
             busy: _capturing == _Target.locked,
             onCapture: _capturing == null && _liveFresh ? () => _capture(_Target.locked) : null,
+            note: _locked != null && _lockedOverflow == true
+                ? 'The sensor overflows when locked. '
+                    '${_unlockedOverflow == false ? 'That\'s fine: overflow counts as locked. ' : ''}'
+                    'The captured value is the last in-range reading on the way.'
+                : null,
           ),
           if (sep != null) ...[
             const SizedBox(height: 8),
@@ -364,6 +411,11 @@ class _CalibrateScreenState extends State<CalibrateScreen> {
     final String position;
     if (!haveCal) {
       position = 'Save a calibration to see where the live reading sits.';
+    } else if (_liveFresh && _liveOverflow) {
+      position = _savedOverflowIsLocked
+          ? 'Live position: overflow, locked'
+          : 'Live position: overflow, unknown (the saved calibration doesn\'t confirm the '
+              'unlocked reading was in range)';
     } else if (t == null) {
       position = 'Live position: no live readings.';
     } else {
@@ -431,6 +483,8 @@ class _Step extends StatelessWidget {
     required this.value,
     required this.busy,
     required this.onCapture,
+    this.note,
+    this.noteIsError = false,
   });
 
   final int number;
@@ -438,6 +492,8 @@ class _Step extends StatelessWidget {
   final Vec3? value;
   final bool busy;
   final VoidCallback? onCapture;
+  final String? note;
+  final bool noteIsError;
 
   @override
   Widget build(BuildContext context) {
@@ -464,6 +520,10 @@ class _Step extends StatelessWidget {
                 ),
               ),
           ]),
+          if (note != null) ...[
+            const SizedBox(height: 8),
+            Text(note!, style: noteIsError ? TextStyle(color: Theme.of(context).colorScheme.error) : null),
+          ],
         ]),
       ),
     );

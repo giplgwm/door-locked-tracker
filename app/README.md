@@ -79,6 +79,10 @@ every 7 days. The paid Apple Developer Program removes that limit and allows Tes
   for about 45 s after the screen opens or the lock state changes; after that, tap the
   refresh icon (at most 3 times a minute) to get more. The device stops sending after
   5 minutes in a row and then ignores refreshes for 15 minutes, so capture promptly.
+  The live view says when the sensor overflows (field beyond its range). Overflow at the
+  locked position is fine: if the unlocked capture stayed in range, the device counts
+  overflow as locked. If the unlocked capture overflowed, the screen asks you to move the
+  magnet or sensor apart and recapture.
   Below that, **Detection thresholds** sets where locked and unlocked start, as a percentage
   of the way from the saved unlocked reading to the saved locked one (defaults: locked above
   30%, unlocked below 15%). It shows where the live reading sits, so you can lock and unlock

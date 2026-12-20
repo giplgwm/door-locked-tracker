@@ -15,7 +15,7 @@ const char *lockStateName(LockState s) {
   return "unknown";
 }
 
-bool Classifier::setReferences(const Vec3 &unlocked, const Vec3 &locked) {
+bool Classifier::setReferences(const Vec3 &unlocked, const Vec3 &locked, bool overflowIsLocked) {
   const Vec3 axis{locked.x - unlocked.x, locked.y - unlocked.y, locked.z - unlocked.z};
   const float len2 = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z;
   if (!(len2 >= MIN_CAL_SEPARATION_UT * MIN_CAL_SEPARATION_UT)) {  // also rejects NaN
@@ -26,6 +26,7 @@ bool Classifier::setReferences(const Vec3 &unlocked, const Vec3 &locked) {
   _axis = axis;
   _axisLen2 = len2;
   _axisLen = sqrtf(len2);
+  _overflowIsLocked = overflowIsLocked;
   _calibrated = true;
   // Re-evaluate from scratch with the new references.
   if (_state != LockState::SensorError) _state = LockState::Unknown;
@@ -47,6 +48,7 @@ bool Classifier::setThresholds(float lockAbove, float unlockBelow) {
 
 void Classifier::clearReferences() {
   _calibrated = false;
+  _overflowIsLocked = false;
   if (_state != LockState::SensorError) _state = LockState::Uncalibrated;
   _candidate = _state;
 }
@@ -85,8 +87,16 @@ bool Classifier::report(LockState s) {
 
 bool Classifier::update(const Vec3 &v, uint32_t nowMs) {
   if (!_calibrated) return report(LockState::Uncalibrated);
+  return consider(classify(v), nowMs);
+}
 
-  const LockState c = classify(v);
+bool Classifier::updateOverflow(uint32_t nowMs) {
+  if (!_calibrated) return report(LockState::Uncalibrated);
+  // The values of an overflowed sample are meaningless; only the fact of overflow counts.
+  return consider(_overflowIsLocked ? LockState::Locked : LockState::Unknown, nowMs);
+}
+
+bool Classifier::consider(LockState c, uint32_t nowMs) {
   if (c == _state) {
     _candidate = c;
     return false;

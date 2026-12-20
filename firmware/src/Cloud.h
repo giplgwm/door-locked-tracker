@@ -45,6 +45,8 @@ void publishState(LockState s);
 void noteLiveNonce(uint32_t nonce, uint32_t now);
 bool liveActive(uint32_t now);
 // Remembers the latest smoothed reading; it's sent if a session is open and one is due.
-void offerLive(const Vec3 &v);
+// `overflow`: this sample overflowed the sensor's range (v is then the last in-range
+// smoothed value). Sent as live.overflow, true if any sample since the last send overflowed.
+void offerLive(const Vec3 &v, bool overflow);
 
 }  // namespace cloud
