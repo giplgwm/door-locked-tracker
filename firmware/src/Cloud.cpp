@@ -55,6 +55,12 @@ uint32_t lastLiveMs = 0;
 bool haveLive = false;
 Vec3 latestLive{};
 
+// health (for link())
+bool lastResultError = false;
+uint32_t okResults = 0;
+bool wifiWasUp = false;
+uint32_t lastReadyMs = 0;  // last time ready() was true, or Wi-Fi came up
+
 void onResult(AsyncResult &r);
 
 bool startOp(Op op, const char *name, uint32_t now) {
@@ -96,6 +102,7 @@ void onResult(AsyncResult &r) {
   const String uid = r.uid();
 
   if (r.isError()) {
+    lastResultError = true;
     Serial.printf("[cloud] %s: error %d %s\n", uid.c_str(), r.error().code(), r.error().message().c_str());
     if (inFlight != Op::None && uid == inFlightUid) finishOp(false);
     return;  // stream and auth errors are retried by the library itself
@@ -107,13 +114,19 @@ void onResult(AsyncResult &r) {
     if (s.isStream()) {
       const String ev = s.event();
       if (ev == "cancel" || ev == "auth_revoked") {
+        lastResultError = true;
         Serial.printf("[cloud] stream %s (check database rules / allowedUsers)\n", ev.c_str());
-      } else {
-        configGen++;  // re-fetch the whole node rather than merge partial events
+        return;
       }
+      configGen++;  // re-fetch the whole node rather than merge partial events
     }
+    lastResultError = false;
+    okResults++;
     return;
   }
+
+  lastResultError = false;
+  okResults++;
 
   if (inFlight == Op::None || uid != inFlightUid) return;
   if (inFlight == Op::Config && configHandler) configHandler(r.c_str());
@@ -177,6 +190,15 @@ void begin(const char *deviceId, ConfigHandler onConfig) {
 
 bool ready() { return started && WiFi.status() == WL_CONNECTED && app.ready(); }
 
+Link link(uint32_t now) {
+  if (WiFi.status() != WL_CONNECTED) return Link::NoWifi;
+  if (lastResultError) return Link::Error;
+  if (ready()) return Link::Online;
+  return now - lastReadyMs >= CLOUD_CONNECT_GRACE_MS ? Link::Error : Link::Connecting;
+}
+
+uint32_t okCount() { return okResults; }
+
 void publishState(LockState s) {
   desiredState = s;
   statePending = true;
@@ -207,12 +229,23 @@ void offerLive(const Vec3 &v) {
 }
 
 void loop(uint32_t now) {
+  const bool wifiUp = WiFi.status() == WL_CONNECTED;
+  if (wifiUp != wifiWasUp) {
+    wifiWasUp = wifiUp;
+    if (wifiUp) {
+      // Errors from requests cut off by the drop say nothing about Firebase itself.
+      lastResultError = false;
+      lastReadyMs = now;
+    }
+  }
+
   if (!started) {
     if (WiFi.status() != WL_CONNECTED) return;
     start();
   }
   app.loop();
   if (!ready()) return;
+  lastReadyMs = now;
 
   if (inFlight != Op::None) {
     if (now - inFlightSinceMs < OP_TIMEOUT_MS) return;

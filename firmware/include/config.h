@@ -10,7 +10,7 @@
 #error "include/secrets.h is missing the Firebase settings added in firmware 2.0 - see include/secrets.example.h."
 #endif
 
-#define FIRMWARE_VERSION "2.0.0"
+#define FIRMWARE_VERSION "2.1.0"
 
 // Device identity. Leave empty to use "door-<last 3 MAC bytes>".
 #define DEVICE_ID ""
@@ -44,8 +44,16 @@
 #define LIVE_SESSION_MS       45000   // a calibration session ends this long after the last nonce bump
 #define FIREBASE_TOKEN_TTL_S  3000    // ID token refresh period (< 3600)
 
+#define CLOUD_CONNECT_GRACE_MS 30000  // Wi-Fi up but Firebase not ready this long -> error
+
 // ---- Wi-Fi
 #define WIFI_RETRY_MS 10000
+
+// ---- Status LED: GPIO -> resistor (220-1k) -> LED anode, cathode -> GND. -1 disables.
+#define STATUS_LED_PIN        7
+#define STATUS_LED_ACTIVE_LOW 0     // 1 if the LED is wired from 3V3 to the pin instead
+#define LED_ONLINE_PERIOD_MS  2000  // online: one blip per period
+#define LED_BLIP_MS           60    // length of a blip / request flash
 
 // ---- Serial diagnostics (useful when mounting/calibrating). 0 disables.
 #define PRINT_INTERVAL_MS 500

@@ -18,6 +18,7 @@
 #include "Classifier.h"
 #include "Cloud.h"
 #include "Magnetometer.h"
+#include "StatusLed.h"
 #include "config.h"
 
 namespace {
@@ -48,6 +49,10 @@ struct Calibration {
 uint32_t lastWifiAttemptMs = 0;
 bool wifiWasConnected = false;
 uint32_t lastPrintMs = 0;
+
+// ---- status LED
+statusled::Pattern ledPattern = statusled::Pattern::Off;
+uint32_t ledSeenOk = 0;
 
 bool sensorReady() { return magOk && sampleCount >= WARMUP_SAMPLES; }
 
@@ -245,6 +250,31 @@ void ensureWifi(uint32_t now) {
   }
 }
 
+// ------------------------------------------------------------------ status LED
+
+// Priority: error (sensor lost or Firebase failing) > offline (no Wi-Fi / still connecting)
+// > online.
+void updateLed() {
+  using statusled::Pattern;
+  const cloud::Link link = cloud::link(millis());
+  Pattern p;
+  if (!magOk || link == cloud::Link::Error) p = Pattern::Error;
+  else if (link == cloud::Link::Online) p = Pattern::Online;
+  else p = Pattern::Offline;
+
+  if (p != ledPattern) {
+    ledPattern = p;
+    statusled::set(p);
+    Serial.printf("[led] %s\n", statusled::patternName(p));
+  }
+
+  const uint32_t ok = cloud::okCount();
+  if (ok != ledSeenOk) {
+    ledSeenOk = ok;
+    statusled::flash();
+  }
+}
+
 // ------------------------------------------------------------------ diagnostics
 
 void printStatus(uint32_t now) {
@@ -266,6 +296,9 @@ void printStatus(uint32_t now) {
 // ------------------------------------------------------------------ arduino
 
 void setup() {
+  statusled::begin(STATUS_LED_PIN, STATUS_LED_ACTIVE_LOW);
+  statusled::set(statusled::Pattern::Offline);  // powered, not connected yet
+
   Serial.begin(115200);
   delay(1500);  // give USB CDC a moment so early logs aren't lost
 
@@ -301,6 +334,7 @@ void loop() {
   updateState(now, newSample);
   ensureWifi(now);
   cloud::loop(now);
+  updateLed();
   printStatus(now);
   delay(5);
 }

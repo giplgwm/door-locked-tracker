@@ -25,6 +25,17 @@ void loop(uint32_t now);
 
 bool ready();  // signed in and Wi-Fi up
 
+// Overall link health, for the status LED.
+//   NoWifi      Wi-Fi not connected
+//   Connecting  Wi-Fi up, Firebase not ready yet (for less than CLOUD_CONNECT_GRACE_MS)
+//   Online      Firebase ready and the latest result was a success
+//   Error       the latest Firebase result was an error (rejected, sign-in failed, stream
+//               cancelled), or Firebase hasn't become ready within the grace period
+enum class Link : uint8_t { NoWifi, Connecting, Online, Error };
+Link link(uint32_t now);
+// Counts successful Firebase results (writes, reads, stream events). Changes = traffic.
+uint32_t okCount();
+
 void publishState(LockState s);
 
 // The app bumps config/liveNonce to open or extend a calibration session. The first nonce

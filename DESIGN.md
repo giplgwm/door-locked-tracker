@@ -95,6 +95,7 @@ on both, from one Dart codebase, and the Firebase plugins are first-party.
 | MCU | ESP32-S3 with **4 MB flash** (built with the `esp32-s3-devkitc-1` board definition, flash size overridden, see section 7) |
 | Sensor | GY-271 breakout carrying a **QST QMC5883P** (I2C address `0x2C`) |
 | Wiring | VCC→3V3, GND→GND, SDA→GPIO 8, SCL→GPIO 9. DRDY is not connected. |
+| Status LED | GPIO 7 → 220 Ω–1 kΩ resistor → LED → GND (active high). Optional; section 5.8. |
 
 - **GPIO 8/9** are the default I2C pins on the ESP32-S3 DevKitC and are free on most S3
   boards. They're configurable in `firmware/include/config.h`.
@@ -103,6 +104,10 @@ on both, from one Dart codebase, and the Firebase plugins are first-party.
   doesn't need more bandwidth.
 - **DRDY not used.** We poll at 20 Hz while the chip produces samples at 50 Hz, so every read
   returns fresh data. Polling saves a wire and an interrupt handler.
+- **GPIO 7 for the LED** (the user's suggestion). It's a plain GPIO on the S3: not a strapping
+  pin (those are 0, 3, 45, 46), and not used by flash, PSRAM (26–37) or USB (19/20). The
+  board's exact model isn't known, so we don't rely on an onboard RGB LED (GPIO 48 or 38 on
+  DevKitC variants), which would need a WS2812 driver anyway.
 
 ### "GY-271" is not one chip
 
@@ -270,6 +275,35 @@ The app does the capture. The device only stores and applies the result.
   ever runs on battery.
 - Auto-reconnect is on, with a manual `WiFi.begin()` retry every 10 s as a backstop.
 
+### 5.8 Status LED
+
+Code: `firmware/src/StatusLed.cpp`; the state comes from `cloud::link()` and `main.cpp`'s
+`updateLed()`. One single-colour LED, so the states are blink patterns:
+
+| Pattern | Meaning |
+|---------|---------|
+| 60 ms blip every 2 s, plus a 60 ms flash per successful Firebase result | Online |
+| Slow blink, 1 Hz | Powered, not connected: no Wi-Fi, or Wi-Fi up and Firebase still connecting |
+| Fast blink, 5 Hz | Error: the latest Firebase result was an error (rejected, sign-in failed, stream cancelled), Firebase not ready 30 s after Wi-Fi came up (`CLOUD_CONNECT_GRACE_MS`), or the magnetometer is missing |
+
+- **Priority: error > not connected > online.** A missing sensor is an error even with no
+  Wi-Fi, because it's the thing that needs a person.
+- **"Error" means the latest result failed, not "any recent error".** One success clears it, so
+  a single dropped request doesn't hold the LED in error, while a persistent rejection (like
+  the empty `/allowedUsers` hit on 2026-12-20, which fails ~5 times a second) keeps it there.
+  A Wi-Fi reconnect also clears it: requests cut off by the drop say nothing about Firebase.
+- **A blip, not solid on, for online.** The device sits by the front door; a steady light is
+  a nuisance at night and tells you less than a pulse (a frozen solid LED looks the same as a
+  working one).
+- **The "pinging" flash** comes from any successful Firebase result: state writes, the
+  5-minute heartbeat, config fetches and stream events. In steady state that's rare, which
+  is why the 2 s blip is there too.
+- **Driven by a Ticker (esp_timer task), not the main loop.** The loop blocks for up to ~1 s
+  during TLS handshakes (section 5.5); blinking from `loop()` would freeze then. The main
+  loop only sets the pattern (single-byte `volatile` writes).
+- **`uncalibrated` is not an error** for the LED: it's a normal step of setup, and the app
+  shows it.
+
 ### 5.7 Configuration and secrets
 
 - `include/config.h` is committed: pins, timings, thresholds.
@@ -336,7 +370,7 @@ create accounts.
   from the command line.
 - First verified build: PlatformIO Core 6.2.0, `espressif32` platform 9.0.0, Arduino-ESP32
   core 4.0.0 (ESP-IDF 6.1.1), ESP32-S3 target. Firmware 2.0 (Firebase) uses 16% of RAM and
-  **89.6% of the 1.25 MB app partition** (1.0 was 76%). TLS and FirebaseClient added about
+  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%). TLS and FirebaseClient added about
   175 KB. Our code builds with no warnings. FirebaseClient 2.2.15 emits one
   `-Wheader-guard` warning from its own `AccessToken.h`. It's harmless, and we don't patch
   the library.
@@ -372,9 +406,10 @@ create accounts.
 
 | What | Status |
 |------|--------|
-| Firmware compiles | ✅ 2026-12-20 (2.0, Firebase). No warnings in our code. |
-| Runs on real hardware | ⚠️ First flash boot-looped (8 MB image on a 4 MB chip). Fixed by the 4 MB override; awaiting a re-test. |
-| Firebase sign-in, stream, writes on hardware | ❌ not tested. Needs the Firebase project (`firebase/README.md`). |
+| Firmware compiles | ✅ 2026-12-20 (2.1, status LED). No warnings in our code. |
+| Runs on real hardware | ✅ 2026-12-20: boots, finds the QMC5883P at 0x2C, readings steady (~9 µT background). |
+| Firebase sign-in, stream, writes on hardware | ✅ 2026-12-20: sign-in, state write and config stream work; a calibration saved from the app arrived and was stored. |
+| Status LED | ⚠️ Serial log shows `offline` → `online` as expected. The physical LED and the error pattern haven't been checked by eye yet. |
 | Classifier | Logic reviewed only. Not unit-tested or tested with a real lock. |
 | QMC5883P register values | Checked against 2 community drivers. Not yet checked against the QST datasheet or real hardware. |
 | Flutter app | ✅ 2026-12-20: `flutter analyze` clean, debug APK builds (Flutter 3.50.3 / Dart 3.14.3). ❌ Not yet run on a phone. iOS not built (needs a Mac). |
@@ -382,8 +417,8 @@ create accounts.
 
 ## 9. Open items
 
-- Test on hardware. Confirm that `[mag] found QMC5883P at 0x2C` appears and the readings look
-  sane.
+- When Firebase rejects the device, FirebaseClient retries the stream about 5 times a second,
+  each time with a new TLS connection, and floods the serial log. Add a back-off.
 - Run the app on an Android phone; build for iOS on a Mac.
 - Register a release signing key (and its SHA fingerprints) before distributing the APK
   beyond debug installs.
@@ -406,6 +441,20 @@ create accounts.
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-20: Status LED; first hardware run with Firebase (firmware 2.1)
+
+- **First run against Firebase on the real board.** Every request failed with
+  `401 Permission denied`: sign-in worked, but `/allowedUsers` was empty, so the rules
+  rejected the device. The user added the UIDs in the console, and sign-in, state writes,
+  the config stream and a calibration from the app then all worked (section 8). The failure
+  also showed FirebaseClient retrying a rejected stream ~5 times a second (section 9).
+- **Added a status LED on GPIO 7** (the user's choice, kept because no onboard LED is known on
+  this board): a blip every 2 s when online, plus a flash per successful request; a slow
+  blink when not connected; a fast blink on error. That 401 case would have shown as a fast
+  blink with no serial cable attached. Reasoning in section 5.8.
+- `cloud::link()` and `cloud::okCount()` expose the link health; `CLOUD_CONNECT_GRACE_MS`
+  (30 s) turns "still connecting" into an error. Firmware version 2.1.0.
 
 ### 2026-12-20: Commit as we go
 

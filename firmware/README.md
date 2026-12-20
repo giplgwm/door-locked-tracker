@@ -16,6 +16,14 @@ reads the state from there and sets the calibration.
 | SCL    | GPIO 9   |
 | DRDY   | not used |
 
+Status LED (optional): GPIO 7 → 220 Ω–1 kΩ resistor → LED anode (long leg), LED cathode → GND.
+
+| LED | Meaning |
+|-----|---------|
+| Short blip every 2 s | Online: Wi-Fi and Firebase connected. An extra flash means a request just went through. |
+| Slow blink (1 per second) | On, but not connected: no Wi-Fi yet, or still connecting to Firebase |
+| Fast blink (5 per second) | Error: Firebase is rejecting the device (rules, allow-list, password), sign-in has failed for 30 s, or the magnetometer is missing |
+
 You can change the pins in [include/config.h](include/config.h). The firmware detects which
 chip your GY-271 carries: **QMC5883L** (0x0D, most common), **QMC5883P** (0x2C) or
 **HMC5883L** (0x1E). All three run on their ~8 gauss range so that a nearby magnet doesn't
@@ -28,7 +36,7 @@ saturate them.
 3. Copy `include/secrets.example.h` to `include/secrets.h`. Fill in your Wi-Fi details, the
    Firebase Web API key and database URL, and the device's Firebase account.
 4. Build and flash: `pio run -t upload`. Then watch the output: `pio device monitor`.
-   You should see `[cloud] started`, then `[cloud] state -> uncalibrated`.
+   You should see `[cloud] started`, `[led] online`, then `[cloud] state -> uncalibrated`.
 5. Calibrate from the app.
 
 If the serial monitor stays blank, see the `ARDUINO_USB_CDC_ON_BOOT` note in
@@ -41,7 +49,7 @@ bytes, unless `DEVICE_ID` is set in `config.h`.
 
 | Path | When | Contents |
 |------|------|----------|
-| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.0.0"}` |
+| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.1.0"}` |
 | `lastSeen` | with every state write, and every 5 min | server timestamp (ms) |
 | `live` | ~4 Hz, only during a calibration session | `{"x": 112.43, "y": -35.10, "z": 48.77}` µT, smoothed |
 
