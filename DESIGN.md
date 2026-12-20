@@ -52,7 +52,7 @@ The device sends the measured field vector, not a locked/unlocked verdict.
 
 | Item | Choice |
 |------|--------|
-| MCU | ESP32-S3 (built for the `esp32-s3-devkitc-1` board definition, 8 MB flash) |
+| MCU | ESP32-S3 with **4 MB flash** (built with the `esp32-s3-devkitc-1` board definition, flash size overridden, see section 7) |
 | Sensor | GY-271 breakout carrying a **QST QMC5883P** (I2C address `0x2C`) |
 | Wiring | VCC→3V3, GND→GND, SDA→GPIO 8, SCL→GPIO 9. DRDY is not connected. |
 
@@ -211,7 +211,17 @@ The full payload, an example and a C# `record` are in
   this size, gives reproducible builds from one `platformio.ini`, and works in VS Code and
   from the command line.
 - First verified build: PlatformIO Core 6.2.0, `espressif32` platform 9.0.0, Arduino-ESP32
-  core 4.0.0, ESP32-S3 target. It builds with no warnings. RAM use is 15%, flash 30%.
+  core 4.0.0, ESP32-S3 target. It builds with no warnings. RAM use is 15%. Flash use is
+  76% of the 1.25 MB app partition.
+- **Flash size is overridden to 4 MB.** The `esp32-s3-devkitc-1` board definition
+  assumes the 8 MB N8 module and its 8 MB partition table. Our board has 4 MB, so
+  `platformio.ini` sets `board_upload.flash_size = 4MB` and
+  `board_build.partitions = default.csv`. Without the override, the 8 MB size written into
+  the image header makes the chip boot-loop before `setup()` runs. `default.csv` is
+  Arduino-ESP32's standard 4 MB table: two 1.25 MB OTA app slots, SPIFFS and a coredump
+  partition. We kept OTA slots instead of using a bigger single-app table (`huge_app.csv`),
+  so OTA updates stay possible. The firmware fits with about 300 KB to spare. If it
+  outgrows 1.25 MB, switch tables and record the trade-off here.
 - PlatformIO is installed in its own virtual environment at `~/.platformio/penv` (where the
   official installer puts it), not in the global Python packages.
 - **`ARDUINO_USB_CDC_ON_BOOT=1`** sends `Serial` to the S3's native USB port, which is
@@ -232,7 +242,7 @@ The full payload, an example and a C# `record` are in
 | What | Status |
 |------|--------|
 | Firmware compiles | ✅ 2026-12-19, no warnings |
-| Runs on real hardware | ❌ not yet tested |
+| Runs on real hardware | ⚠️ First flash boot-looped (8 MB image on a 4 MB chip). Fixed by the 4 MB override; awaiting a re-test. |
 | QMC5883P register values | Checked against 2 community drivers. Not yet checked against the QST datasheet or real hardware. |
 | C# server | ❌ not written |
 
@@ -252,6 +262,15 @@ The full payload, an example and a C# `record` are in
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-19: Build for 4 MB flash (fixes boot loop)
+
+- First flash to the real board boot-looped before `setup()`:
+  `Detected size(4096k) smaller than the size in the binary image header(8192k)`. The board
+  has 4 MB of flash, but the `esp32-s3-devkitc-1` definition assumes 8 MB.
+- Added `board_upload.flash_size = 4MB` and `board_build.partitions = default.csv` to
+  `platformio.ini`. I checked that the generated bootloader and app headers now say 4 MB.
+  Kept a two-OTA-slot table so OTA updates stay possible (section 7).
 
 ### 2026-12-19: Fixed typos in CLAUDE.md
 
