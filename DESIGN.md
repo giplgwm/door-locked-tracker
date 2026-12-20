@@ -636,7 +636,7 @@ create accounts.
 | What | Status |
 |------|--------|
 | Firmware compiles | ✅ 2026-12-20 (2.6, OTA; both the `esp32-s3` and `ota` environments; 62.8% of the 1.875 MB app partition). No warnings in our code. |
-| OTA updates | ❌ Not yet tried on hardware: needs a USB flash of 2.6 first (it also writes the new partition table), then an OTA upload. Rollback not yet tested (e.g. an OTA of a build with a wrong Wi-Fi password should come back after 5 min). Checked so far: the upload script finds `OTA_PASSWORD` in `secrets.h`; the prebuilt S3 bootloader has rollback enabled. |
+| OTA updates | ⚠️ 2026-12-20: 2.6 flashed over USB with the new partition table; boots from `app0`, kept its calibration, logs `[ota] listening as door-e76664.local`. The PC (Windows 10) doesn't resolve that `.local` name, so uploads need the IP (`--upload-port` or `OTA_UPLOAD_PORT`; a DHCP reservation keeps it stable). No OTA upload yet. Rollback not yet tested (e.g. an OTA of a build with a wrong Wi-Fi password should come back after 5 min). Checked so far: the upload script finds `OTA_PASSWORD` in `secrets.h`; the prebuilt S3 bootloader has rollback enabled. |
 | Calibration session cap | ✅ 2026-12-20 on hardware, with a test build (60 s cap, 30 s cooldown) and `liveNonce` bumped every ~18 s from the Firebase CLI: opened, extended up to the cap, cut off at 60 s, a bump during the cooldown ignored, reopened after it; `live` was being written during the reopened session. A single bump closed on its own after 45 s with no cooldown. The real 2.3.0 build then booted and opened a session on a bump. The 5/15 min values themselves weren't timed on hardware. |
 | Back-off | ✅ Stream back-off verified on hardware with a denied path. ⚠️ Sign-in back-off not yet tested on hardware. |
 | Runs on real hardware | ✅ 2026-12-20: boots, finds the QMC5883P at 0x2C, readings steady (~9 µT background). |
@@ -684,6 +684,13 @@ create accounts.
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-20: 2.6 on the board over USB
+
+- Flashed 2.6 over USB, which also wrote the `min_spiffs.csv` partition table. Calibration and
+  default thresholds came back from NVS as expected. The OTA listener starts once Wi-Fi is up.
+- The PC can't resolve `door-e76664.local`, so `--upload-port` must be the IP for now
+  (section 8). No code change.
 
 ### 2026-12-20: Firmware updates over Wi-Fi; bigger app partitions (firmware 2.6)
 
