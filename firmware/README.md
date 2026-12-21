@@ -56,6 +56,10 @@ pio run -e ota -t upload --upload-port door-xxxxxx.local
   `.local` names don't resolve on your PC, use the device's IP address (serial log
   `[wifi] connected, ip=…`, or your router's client list).
 - Put `#define OTA_UPLOAD_PORT "door-xxxxxx.local"` in `secrets.h` to drop `--upload-port`.
+- If it fails with "No response from device" after authenticating, the PC's firewall is
+  blocking the device's connection back. With `ufw`, allow one port and pin the upload to it:
+  `sudo ufw allow proto tcp from <device IP> to any port 47602`, then
+  `PLATFORMIO_UPLOAD_FLAGS="--host_port=47602" pio run -e ota -t upload --upload-port <device IP>`.
 - The password is `OTA_PASSWORD` from `secrets.h`; the upload reads it from there.
 - The LED stays on during the transfer, then the device reboots into the new firmware.
 - **Rollback:** a new firmware has to stay on Wi-Fi for 1 minute to be kept. If it crashes
