@@ -87,6 +87,7 @@ bool lastResultError = false;
 uint32_t okResults = 0;
 bool wifiWasUp = false;
 uint32_t lastReadyMs = 0;  // last time ready() was true, or Wi-Fi came up
+uint32_t lastOkMs = 0;     // last successful result, or Wi-Fi came up (for stalled())
 
 void onResult(AsyncResult &r);
 
@@ -196,11 +197,13 @@ void onResult(AsyncResult &r) {
     streamBackoff.reset();
     lastResultError = false;
     okResults++;
+    lastOkMs = millis();
     return;
   }
 
   lastResultError = false;
   okResults++;
+  lastOkMs = millis();
 
   if (inFlight == Op::None || uid != inFlightUid) return;
   if (inFlight == Op::Config && configHandler) configHandler(r.c_str());
@@ -321,6 +324,10 @@ Link link(uint32_t now) {
 
 uint32_t okCount() { return okResults; }
 
+bool stalled(uint32_t now) {
+  return started && WiFi.status() == WL_CONNECTED && now - lastOkMs >= CLOUD_RESTART_AFTER_MS;
+}
+
 void publishState(LockState s) {
   desiredState = s;
   statePending = true;  // sent at the next opportunity (after any back-off)
@@ -366,6 +373,7 @@ void loop(uint32_t now) {
       // Failures cut off by the drop say nothing about Firebase itself: start fresh.
       lastResultError = false;
       lastReadyMs = now;
+      lastOkMs = now;  // time without Wi-Fi counts towards the Wi-Fi limit, not this one
       authBackoff.reset();
       streamBackoff.reset();
       requestBackoff.reset();
@@ -390,6 +398,7 @@ void loop(uint32_t now) {
   if (inFlight != Op::None) {
     if (now - inFlightSinceMs < OP_TIMEOUT_MS) return;
     Serial.printf("[cloud] %s timed out\n", inFlightUid.c_str());
+    lastResultError = true;  // otherwise a stuck connection would leave the LED on "online"
     finishOp(false);
   }
   if (requestBackoff.waiting(now)) return;

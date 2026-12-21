@@ -382,6 +382,23 @@ The app does the capture. The device only stores and applies the result.
     re-subscribes after 2, 4, 8, … 128 s, LED stays on error. The sign-in back-off is not
     yet tested on hardware: that needs a wrong password, and repeated failed sign-ins can
     get the account temporarily locked.
+- **A timeout counts as an error** (since 2.7). A request with no result after 15 s
+  (`OP_TIMEOUT_MS`) is given up and backs off like any failure. Before 2.7 it didn't touch the
+  LED's error flag, so a stuck connection could show "online" while nothing was sent.
+- **Restart when Firebase is stuck** (since 2.7). With Wi-Fi up but no successful result of
+  any kind (write, read or stream event) for 20 min (`CLOUD_RESTART_AFTER_MS`), the device
+  reboots (`cloud::stalled()`, acted on in `main.cpp`).
+  - *Why:* the back-offs handle failures the server reports. They can't fix a state we can't
+    see from outside the library, such as a wedged TLS connection or a stuck sign-in. A reboot
+    brings back a clean Wi-Fi, TLS and token, and that's what fixed the 2026-12-20 outage.
+  - *Why 20 min:* healthy operation succeeds at least every 5 min (the heartbeat). 20 min is
+    3 missed heartbeats plus the 5 min back-off cap, so a brief Firebase outage, or a few
+    failures in a row, never triggers it.
+  - *Not a loop risk:* with a wrong password or rules that reject the device, it signs in
+    3 times an hour, well below anything that locks the account, and a few KB each time
+    (section 5.9).
+  - The timer restarts when Wi-Fi comes up, so an outage counts only towards the Wi-Fi limit
+    (section 5.6).
 - **A rejected request first looks like a success.** The library hands over the response body
   as data *before* it reports the HTTP status, so a 401 arrives first as an "available"
   result whose payload is the bare text `Permission denied`, then as an error. Until 2.2 that
@@ -407,7 +424,38 @@ The app does the capture. The device only stores and applies the result.
 - **`WiFi.setSleep(false)`.** Modem sleep adds latency to outgoing requests. The device is
   assumed to run from USB or mains power, so power use doesn't matter. Revisit this if it
   ever runs on battery.
-- Auto-reconnect is on, with a manual `WiFi.begin()` retry every 10 s as a backstop.
+- **The core reconnects; we only back it up** (since 2.7). Auto-reconnect is on
+  (`setAutoReconnect(true)`). While disconnected, the loop calls `WiFi.reconnect()` every
+  60 s (`WIFI_KICK_MS`). That covers the reasons the core won't retry (e.g. the AP rejecting
+  the password).
+  - *Why not the old backstop:* until 2.6 the loop called `WiFi.disconnect()` +
+    `WiFi.begin()` every 10 s while disconnected. In Arduino-ESP32 4.0 (`STA.cpp`),
+    `disconnect()` raises a `WIFI_REASON_ASSOC_LEAVE` event, and the core treats that as
+    deliberate: it stops its own reconnect. So every 10 s we cancelled the attempt in progress
+    and started over, and an attempt that needs more than 10 s (scan, auth retries and DHCP on
+    a weak signal by the door) could never finish. On 2026-12-20 the device stayed off Wi-Fi
+    for over 20 min until a power blip rebooted it.
+  - *Why `reconnect()` is safe:* when not associated it is just `esp_wifi_connect()` with
+    the stored config, without a disconnect first, so it doesn't cancel a running attempt.
+    When associated without an IP (`WL_IDLE_STATUS`) it does disconnect first, but only once
+    a minute, which leaves DHCP plenty of time.
+- **Restart after 10 min without Wi-Fi** (`WIFI_RESTART_AFTER_MS`, since 2.7). A reboot is
+  the last resort: it starts the Wi-Fi driver, TLS and sign-in from scratch. If the router is
+  off for hours, the device reboots every 10 min, which costs nothing. The limit is longer
+  than the OTA rollback timer (5 min, section 5.10), so a new image that can't reach Wi-Fi
+  still rolls back as designed.
+- **Disconnect reasons are logged** on serial (`WiFi.onEvent` for
+  `ARDUINO_EVENT_WIFI_STA_DISCONNECTED`, with the core's `disconnectReasonName()`): the reason
+  when the link drops, then once a minute the count of failed attempts with the latest
+  reason, and the outage length on reconnect. The handler runs on the Wi-Fi event task, so it
+  only stores the reason; the loop prints it. Nothing is written to the database yet
+  (section 9).
+- **Not heat or power, as far as we can tell.** Brownout detection
+  (`CONFIG_ESP_BROWNOUT_DET`, level 7) and the task watchdog (5 s, panic) are on in the
+  prebuilt SDK, so a sagging supply or a crash would reset the chip, and a reset reconnects
+  within seconds. The 2026-12-20 device stayed up and offline. The 5 V 3 A supply only gives
+  headroom: the S3 draws about 0.1–0.4 A. Its DC jack was loose enough to cut out when
+  touched, so it should be secured anyway (section 9).
 
 ### 5.8 Status LED
 
@@ -418,7 +466,7 @@ Code: `firmware/src/StatusLed.cpp`; the state comes from `cloud::link()` and `ma
 |---------|---------|
 | 60 ms blip every 2 s, plus a 60 ms flash per successful Firebase result | Online |
 | Slow blink, 1 Hz | Powered, not connected: no Wi-Fi, or Wi-Fi up and Firebase still connecting |
-| Fast blink, 5 Hz | Error: the latest Firebase result was an error (rejected, sign-in failed, stream cancelled), Firebase not ready 30 s after Wi-Fi came up (`CLOUD_CONNECT_GRACE_MS`), or the magnetometer is missing |
+| Fast blink, 5 Hz | Error: the latest Firebase result was an error (rejected, sign-in failed, stream cancelled, request timed out), Firebase not ready 30 s after Wi-Fi came up (`CLOUD_CONNECT_GRACE_MS`), or the magnetometer is missing |
 | Steady on | Receiving a firmware update over Wi-Fi (section 5.10) |
 
 - **Priority: updating > error > not connected > online.** The OTA start handler sets
@@ -438,7 +486,10 @@ Code: `firmware/src/StatusLed.cpp`; the state comes from `cloud::link()` and `ma
   is why the 2 s blip is there too.
 - **Driven by a Ticker (esp_timer task), not the main loop.** The loop blocks for up to ~1 s
   during TLS handshakes (section 5.5); blinking from `loop()` would freeze then. The main
-  loop only sets the pattern (single-byte `volatile` writes).
+  loop only sets the pattern (single-byte `volatile` writes). The catch: if the loop hangs,
+  the LED keeps showing its last pattern, so "online" doesn't prove the loop is running.
+  A watchdog for that is an open item (section 9). Until then, the 5 min heartbeat flash is
+  the sign of life.
 - **`uncalibrated` is not an error** for the LED: it's a normal step of setup, and the app
   shows it.
 
@@ -480,6 +531,7 @@ The real risks are runaway loops, not normal use:
 | Wrong device password | Sign-in every 5 s. Not database traffic, but it hammers Auth and can lock the account | Back-off |
 | Calibrate screen left open on a phone | If the app kept bumping `liveNonce`, the device would send `live` at 4 Hz: ~2 KB/s ≈ 5 GB/month | The app bumps only on open, on a lock-state change and on manual refresh (≤ 3/min), so an idle open screen streams for 45 s and stops (section 5.4) |
 | Anything that keeps bumping `liveNonce` (a flapping lock with the screen open, a buggy or old app build) | As above: ~5 GB/month from the device, ~6 GB with an app listening, ~60 % of the allowance | Device cap (section 5.4): at most 5 min on per 20 min, 25 % duty. Worst case ~1.3 GB/month from the device, ~1.6 GB with an app listening; with normal use, **~1.7 GB, about 17 % of 10 GB** |
+| Self-restarts (2.7: no Firebase success for 20 min, section 5.5; no Wi-Fi for 10 min, section 5.6) | Each boot means a sign-in, a stream, a config fetch and a state write: ~20 KB with handshakes | Fixed 20 min limit, so a device Firebase keeps rejecting restarts at most 3 times an hour: ~1.5 MB/day, ~45 MB/month. A Wi-Fi restart generates no database traffic until Wi-Fi is back. |
 
 Check actual use in the console under Realtime Database → Usage. The profiler doesn't count
 network overhead.
@@ -594,7 +646,7 @@ create accounts.
   from the command line.
 - First verified build: PlatformIO Core 6.2.0, `espressif32` platform 9.0.0, Arduino-ESP32
   core 4.0.0 (ESP-IDF 6.1.1), ESP32-S3 target. Firmware 2.0 (Firebase) uses 16% of RAM and
-  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%; 2.3 is 89.9%; 2.4 and 2.5 are 90.0%; 2.6 with OTA is 1.24 MB, 62.8% of the larger 1.875 MB partition it now has, see below). TLS and FirebaseClient added about
+  **89.6% of the 1.25 MB app partition** (1.0 was 76%; 2.1 with the status LED is 89.7%; 2.3 is 89.9%; 2.4 and 2.5 are 90.0%; 2.6 with OTA is 1.24 MB, 62.8% of the larger 1.875 MB partition it now has, see below; 2.7 is 63.0%). TLS and FirebaseClient added about
   175 KB. Our code builds with no warnings. FirebaseClient 2.2.15 emits one
   `-Wheader-guard` warning from its own `AccessToken.h`. It's harmless, and we don't patch
   the library.
@@ -621,8 +673,12 @@ create accounts.
 - **`ARDUINO_USB_CDC_ON_BOOT=1`** sends `Serial` to the S3's native USB port, which is
   the only USB port on most small S3 boards. Boards with a separate UART port need this set
   to `0` to see serial output on that port.
-- The code avoids APIs that changed between Arduino-ESP32 2.x and 3.x/4.x, such as
-  `WiFi.onEvent` signatures and ambiguous `Wire.requestFrom` overloads, so it builds on either.
+- **Arduino-ESP32 3.x or later is required** since 2.7. The disconnect-reason handler uses the
+  3.x+ `WiFi.onEvent` signature (`arduino_event_id_t`, `arduino_event_info_t`) and
+  `WiFi.STA.disconnectReasonName()`. The code used to avoid APIs that changed between 2.x
+  and 3.x/4.x so it built on either. That no longer mattered: the project has only ever run
+  on 4.0, and FirebaseClient, the rollback hook and the partition setup were never tried on 2.x.
+  It still avoids the ambiguous `Wire.requestFrom` overloads.
 - **The git repository uses SHA-256 object IDs**, because the GitHub repository
   (`giplgwm/door-locked-tracker`) was created that way and Git can't push between hash
   formats. Clones need a Git version with SHA-256 support, and some third-party tools don't
@@ -635,7 +691,8 @@ create accounts.
 
 | What | Status |
 |------|--------|
-| Firmware compiles | ✅ 2026-12-20 (2.6, OTA; both the `esp32-s3` and `ota` environments; 62.8% of the 1.875 MB app partition). No warnings in our code. |
+| Firmware compiles | ✅ 2026-12-20 (2.7, Wi-Fi recovery; both the `esp32-s3` and `ota` environments; 63.0% of the 1.875 MB app partition). No warnings in our code. |
+| Wi-Fi recovery and self-restarts (2.7) | ❌ Not yet on hardware. To do: AP off for ~2 min (expect the logged reason, a kick a minute, reconnect when the AP returns); test builds with 2 min limits for the Wi-Fi restart and for the Firebase stall restart (heartbeat pointed at a denied path); then a night at the door with `lastSeen` never more than 5 min old. |
 | OTA updates | ⚠️ 2026-12-20: 2.6 flashed over USB with the new partition table; boots from `app0`, kept its calibration, logs `[ota] listening as door-e76664.local`. The PC (Windows 10) doesn't resolve that `.local` name, so uploads need the IP (`--upload-port` or `OTA_UPLOAD_PORT`; a DHCP reservation keeps it stable). No OTA upload yet. Rollback not yet tested (e.g. an OTA of a build with a wrong Wi-Fi password should come back after 5 min). Checked so far: the upload script finds `OTA_PASSWORD` in `secrets.h`; the prebuilt S3 bootloader has rollback enabled. |
 | Calibration session cap | ✅ 2026-12-20 on hardware, with a test build (60 s cap, 30 s cooldown) and `liveNonce` bumped every ~18 s from the Firebase CLI: opened, extended up to the cap, cut off at 60 s, a bump during the cooldown ignored, reopened after it; `live` was being written during the reopened session. A single bump closed on its own after 45 s with no cooldown. The real 2.3.0 build then booted and opened a session on a bump. The 5/15 min values themselves weren't timed on hardware. |
 | Back-off | ✅ Stream back-off verified on hardware with a denied path. ⚠️ Sign-in back-off not yet tested on hardware. |
@@ -667,6 +724,15 @@ create accounts.
   roughly 9 G at 1.5″ and over 20 G at 1″). Overflow when locked is handled since 2.5;
   check that the device reports `locked` there, and that the unlocked position stays in
   range.
+- Test the 2.7 Wi-Fi recovery and self-restarts on hardware (section 8).
+- Secure the DC jack: it cut out when touched while opening the case on 2026-12-20.
+- A watchdog for a hung main loop (`enableLoopWDT()` with a longer timeout through
+  `esp_task_wdt_reconfigure`, paused during OTA). The timer-driven LED keeps showing "online"
+  if the loop hangs (section 5.8). Not part of 2.7: the user chose the Wi-Fi fix and the stall
+  restart first.
+- Diagnostics in the database: the reset reason (`esp_reset_reason()`: brownout, watchdog,
+  our own restart), Wi-Fi drop count, last drop reason and RSSI, written with the heartbeat
+  (~1.3 MB/month). With it, the next outage could be explained without a serial cable.
 - Unit-test `Classifier` (it's pure logic) with PlatformIO's native test runner.
 - Tighter database rules: device-only `state`/`lastSeen`/`live`, app-only `config`, and
   value validation.
@@ -684,6 +750,28 @@ create accounts.
 ## Decision log
 
 Newest first. Each commit adds an entry: the date, what changed, and why.
+
+### 2026-12-20: Device recovers from a lost connection on its own (firmware 2.7)
+
+- **The incident:** about 20 min after its last state write, the device stopped sending
+  heartbeats and never came back. Its LED blinked slowly ("not connected"), and the LAN
+  didn't show it. A power blip while opening the case rebooted it, and it reconnected at
+  once. There was no serial log, so the cause of the drop itself isn't known.
+- **Why it didn't come back:** the Wi-Fi backstop called `WiFi.disconnect()` + `WiFi.begin()`
+  every 10 s, and the core treats our disconnect as deliberate and cancels its own reconnect.
+  Any attempt slower than 10 s was cut off forever (section 5.6). Replaced by the core's
+  auto-reconnect, a `WiFi.reconnect()` nudge every 60 s, and a restart after 10 min without
+  Wi-Fi.
+- **Firebase stall restart:** Wi-Fi up but no successful Firebase result for 20 min → reboot.
+  Request timeouts now count as errors, so the LED stops showing "online" when nothing is
+  getting through (section 5.5).
+- **Heat or the 5 V 3 A supply were ruled out** as the main cause: brownout detection and the
+  task watchdog would have reset the chip, and a reset reconnects. The loose DC jack is now an
+  open item.
+- **Scope chosen by the user:** the Wi-Fi fix and the stall restart. A loop watchdog and
+  diagnostics written to the database were proposed and left for later (section 9). The code
+  now needs Arduino-ESP32 3.x+ (`onEvent` signature, section 7). Firmware 2.7.0; not yet
+  tested on hardware.
 
 ### 2026-12-20: 2.6 on the board over USB
 

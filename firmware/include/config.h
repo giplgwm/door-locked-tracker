@@ -15,7 +15,7 @@
 #endif
 static_assert(sizeof(OTA_PASSWORD) > 8, "OTA_PASSWORD must be at least 8 characters");
 
-#define FIRMWARE_VERSION "2.6.0"
+#define FIRMWARE_VERSION "2.7.0"
 
 // Device identity. Leave empty to use "door-<last 3 MAC bytes>".
 #define DEVICE_ID ""
@@ -56,9 +56,13 @@ static_assert(sizeof(OTA_PASSWORD) > 8, "OTA_PASSWORD must be at least 8 charact
 #define FIREBASE_TOKEN_TTL_S  3000    // ID token refresh period (< 3600)
 
 #define CLOUD_CONNECT_GRACE_MS 30000  // Wi-Fi up but Firebase not ready this long -> error
+// Wi-Fi up but no successful Firebase result this long -> restart. 3 missed heartbeats plus
+// the 5 min back-off cap, so a brief Firebase outage doesn't trigger it (DESIGN.md 5.5).
+#define CLOUD_RESTART_AFTER_MS 1200000  // 20 min
 
-// ---- Wi-Fi
-#define WIFI_RETRY_MS 10000
+// ---- Wi-Fi (DESIGN.md 5.6). The core reconnects on its own; these are the backstops.
+#define WIFI_KICK_MS          60000   // while disconnected, nudge with WiFi.reconnect() this often
+#define WIFI_RESTART_AFTER_MS 600000  // still no Wi-Fi this long after the drop -> restart (10 min)
 
 // ---- OTA updates (see Ota.h). A new image is confirmed after this long on Wi-Fi...
 #define OTA_CONFIRM_AFTER_MS  60000

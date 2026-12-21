@@ -58,8 +58,13 @@ struct Thresholds {
 constexpr Thresholds kDefaultThresholds{LOCK_T_HIGH, LOCK_T_LOW};
 
 // ---- wifi / diagnostics
-uint32_t lastWifiAttemptMs = 0;
 bool wifiWasConnected = false;
+uint32_t wifiDownSinceMs = 0;  // start of the current outage (boot counts as one)
+uint32_t lastWifiKickMs = 0;
+// Written by the Wi-Fi event task, read by the loop (single-word writes, no lock).
+volatile uint8_t lastDropReason = 0;
+volatile uint32_t dropEvents = 0;  // every disconnect event, including failed reconnect attempts
+uint32_t dropEventsAtDown = 0;
 uint32_t lastPrintMs = 0;
 
 // ---- status LED
@@ -336,25 +341,59 @@ void updateState(uint32_t now, Sample sample) {
   }
 }
 
+// ------------------------------------------------------------------ restarts
+
+// The last resort when the device can't get back online by itself (DESIGN.md 5.6 and 5.5).
+// A reboot is what fixed the 2026-12-20 outage, and it starts Wi-Fi, TLS and sign-in clean.
+[[noreturn]] void restartBecause(const char *why, uint32_t forMs) {
+  Serial.printf("[boot] %s for %lu s, restarting\n", why, (unsigned long)(forMs / 1000));
+  Serial.flush();
+  ESP.restart();
+  while (true) {
+  }
+}
+
 // ------------------------------------------------------------------ wifi
 
+// Runs on the Wi-Fi event task: only record, the loop does the logging.
+void onWifiDisconnected(arduino_event_id_t, arduino_event_info_t info) {
+  lastDropReason = info.wifi_sta_disconnected.reason;
+  dropEvents = dropEvents + 1;
+}
+
+const char *dropReasonName() {
+  const uint8_t r = lastDropReason;
+  return r ? WiFi.STA.disconnectReasonName((wifi_err_reason_t)r) : "none";
+}
+
+// The core reconnects by itself after a drop (setAutoReconnect). This used to call
+// WiFi.disconnect() + WiFi.begin() every 10 s, but the core treats our disconnect as
+// "voluntary" and stops its own reconnect, so an attempt slower than 10 s could never
+// finish. Now we only nudge with WiFi.reconnect(), which doesn't disconnect first, and
+// restart if nothing works for WIFI_RESTART_AFTER_MS.
 void ensureWifi(uint32_t now) {
-  bool connected = WiFi.status() == WL_CONNECTED;
+  const bool connected = WiFi.status() == WL_CONNECTED;
   if (connected != wifiWasConnected) {
     wifiWasConnected = connected;
     if (connected) {
-      Serial.printf("[wifi] connected, ip=%s rssi=%d\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      Serial.printf("[wifi] connected after %lu s, ip=%s rssi=%d\n", (unsigned long)((now - wifiDownSinceMs) / 1000),
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI());
     } else {
-      Serial.println("[wifi] disconnected");
+      wifiDownSinceMs = now;
+      lastWifiKickMs = now;
+      dropEventsAtDown = dropEvents;
+      Serial.printf("[wifi] disconnected (reason: %s)\n", dropReasonName());
     }
   }
   if (connected) return;
 
-  if (now - lastWifiAttemptMs >= WIFI_RETRY_MS) {
-    lastWifiAttemptMs = now;
-    Serial.printf("[wifi] connecting to \"%s\"...\n", WIFI_SSID);
-    WiFi.disconnect();
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  if (now - wifiDownSinceMs >= WIFI_RESTART_AFTER_MS) restartBecause("no Wi-Fi", WIFI_RESTART_AFTER_MS);
+  if (now - lastWifiKickMs >= WIFI_KICK_MS) {
+    lastWifiKickMs = now;
+    Serial.printf("[wifi] still disconnected after %lu s (%lu failed attempts, last reason: %s), retrying\n",
+                  (unsigned long)((now - wifiDownSinceMs) / 1000), (unsigned long)(dropEvents - dropEventsAtDown),
+                  dropReasonName());
+    WiFi.reconnect();
   }
 }
 
@@ -434,7 +473,8 @@ void setup() {
   WiFi.setHostname(deviceId);
   WiFi.setSleep(false);  // lower latency; the board is assumed to be mains/USB powered
   WiFi.setAutoReconnect(true);
-  lastWifiAttemptMs = millis();
+  WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  wifiDownSinceMs = lastWifiKickMs = millis();
   Serial.printf("[wifi] connecting to \"%s\"...\n", WIFI_SSID);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
@@ -448,6 +488,7 @@ void loop() {
   ensureWifi(now);
   ota::loop(now);
   cloud::loop(now);
+  if (cloud::stalled(now)) restartBecause("Wi-Fi up but no Firebase success", CLOUD_RESTART_AFTER_MS);
   updateLed();
   printStatus(now);
   delay(5);

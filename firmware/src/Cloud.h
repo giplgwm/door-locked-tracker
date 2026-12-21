@@ -35,6 +35,10 @@ enum class Link : uint8_t { NoWifi, Connecting, Online, Error };
 Link link(uint32_t now);
 // Counts successful Firebase results (writes, reads, stream events). Changes = traffic.
 uint32_t okCount();
+// True when Wi-Fi is up but nothing has succeeded for CLOUD_RESTART_AFTER_MS: whatever is
+// wrong (a wedged connection, a library state we can't reach) hasn't cleared on its own, and
+// the caller restarts the device (DESIGN.md 5.5).
+bool stalled(uint32_t now);
 
 void publishState(LockState s);
 

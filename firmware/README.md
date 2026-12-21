@@ -71,7 +71,7 @@ bytes, unless `DEVICE_ID` is set in `config.h`.
 
 | Path | When | Contents |
 |------|------|----------|
-| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.6.0"}` |
+| `state` | on boot and on every change | `{"lock": "locked", "since": <server ms>, "firmware": "2.7.0"}` |
 | `lastSeen` | with every state write, and every 5 min | server timestamp (ms) |
 | `live` | ~4 Hz, only during a calibration session | `{"x": 112.43, "y": -35.10, "z": 48.77, "overflow": false}` µT, smoothed. `overflow` is true if any sample since the previous write exceeded the sensor's range; x/y/z are then the last in-range smoothed value. |
 
